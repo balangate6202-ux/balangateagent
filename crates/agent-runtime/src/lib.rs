@@ -5,12 +5,14 @@
 pub mod agent;
 pub mod dispatch;
 pub mod executor;
+pub mod ipc;
 pub mod model;
 pub mod routing;
 
 pub use agent::{AgentOutcome, AgentSession, DispatchRecord};
 pub use dispatch::{Dispatch, ToolExecutor, ToolRegistry, ToolSpec, dispatch_tool_call};
 pub use executor::WorkspaceExecutor;
+pub use ipc::{ClientRequest, FrameDecoder, ServerEvent, encode};
 pub use model::{
     AssistantTurn, ChatMessage, CloudProvider, LlamaProvider, Model, ScriptedModel, WireToolCall,
 };

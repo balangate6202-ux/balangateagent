@@ -4,6 +4,7 @@
 
 pub mod agent;
 pub mod composite;
+pub mod config;
 pub mod dispatch;
 pub mod egress_guard;
 pub mod executor;
@@ -21,6 +22,7 @@ pub mod skill;
 
 pub use agent::{AgentOutcome, AgentSession, DispatchRecord};
 pub use composite::{CompositeExecutor, DynToolExecutor};
+pub use config::{Config, ConfigError, PermissionMode, capability_from_str};
 pub use dispatch::{Dispatch, ToolExecutor, ToolRegistry, ToolSpec, dispatch_tool_call};
 pub use egress_guard::{EgressDecision, SecretFinding, screen as screen_egress};
 pub use executor::WorkspaceExecutor;

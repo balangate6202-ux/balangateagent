@@ -12,6 +12,7 @@ pub mod ipc_server;
 pub mod model;
 pub mod n8n_executor;
 pub mod routing;
+pub mod search;
 
 pub use agent::{AgentOutcome, AgentSession, DispatchRecord};
 pub use dispatch::{Dispatch, ToolExecutor, ToolRegistry, ToolSpec, dispatch_tool_call};
@@ -25,4 +26,7 @@ pub use model::{
 };
 pub use n8n_executor::N8nExecutor;
 pub use routing::{EgressCard, ModelRouter, ProviderConfig, RouteOutcome};
+pub use search::{
+    SearchExecutor, SearchProvider, SearchResult, TavilyProvider, WebSearch, format_citations,
+};
 pub use secret_store::{EnvSecretStore, MapSecretStore, SecretRef, SecretStore, SecretString};

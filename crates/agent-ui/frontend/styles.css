@@ -1,0 +1,107 @@
+:root {
+  --bg: #1e1f24;
+  --panel: #26282f;
+  --border: #353842;
+  --text: #e6e7ea;
+  --muted: #9aa0ab;
+  --accent: #5b8cff;
+  --ok: #4caf78;
+  --warn: #d8a64a;
+  --bad: #d05b6a;
+  font-family: "Segoe UI", system-ui, sans-serif;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  height: 100vh;
+}
+
+.workspace {
+  display: grid;
+  grid-template-columns: 280px 1fr 320px;
+  gap: 1px;
+  height: 100vh;
+  background: var(--border);
+}
+
+.col {
+  background: var(--panel);
+  padding: 14px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+h2 {
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+  margin: 4px 0 10px;
+}
+
+textarea {
+  width: 100%;
+  background: #1b1c21;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px;
+  resize: vertical;
+  font-family: inherit;
+}
+
+button {
+  margin-top: 8px;
+  background: var(--accent);
+  color: white;
+  border: none;
+  border-radius: 6px;
+  padding: 8px 12px;
+  cursor: pointer;
+  font-weight: 600;
+}
+button:disabled { background: #3a3d46; color: var(--muted); cursor: default; }
+
+.history { list-style: none; padding: 0; margin: 16px 0 0; }
+.history li {
+  font-size: 13px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: #1b1c21;
+  margin-bottom: 6px;
+  color: var(--muted);
+}
+
+.log { flex: 1; font-size: 13px; line-height: 1.5; }
+.entry { padding: 6px 8px; border-radius: 6px; margin-bottom: 6px; background: #1b1c21; }
+.entry .tag { font-weight: 700; margin-right: 6px; }
+.entry.tool .tag { color: var(--accent); }
+.entry.executed .tag { color: var(--ok); }
+.entry.denied .tag, .entry.failed .tag { color: var(--bad); }
+.entry.result { background: #1d2a22; }
+.entry.result .tag { color: var(--ok); }
+.entry.error { background: #2a1d20; }
+.entry.error .tag { color: var(--bad); }
+
+.approval {
+  background: #1b1c21;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px;
+  font-size: 13px;
+  min-height: 60px;
+}
+.approval.empty { color: var(--muted); }
+.approval .risk { color: var(--warn); font-weight: 700; }
+.approval pre { white-space: pre-wrap; word-break: break-word; color: var(--muted); margin: 6px 0 0; }
+.approval-actions { display: flex; gap: 8px; }
+.approval-actions button { flex: 1; }
+#deny-btn { background: var(--bad); }
+#deny-btn:disabled { background: #3a3d46; }
+
+.status { font-size: 12px; color: var(--muted); }

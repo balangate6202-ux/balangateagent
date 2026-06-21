@@ -42,7 +42,7 @@ crates/
 | IPC protocol + length-delimited JSON codec | ✅ |
 | IPC transport binding (localhost socket + generic streams) | ✅ |
 | Async `ToolExecutor`; n8n as a policy-gated async tool | ✅ |
-| WPF desktop UI | ⏳ not built here (no .NET toolchain in this environment) |
+| Tauri desktop UI (three-column; in-process commands/events) | ✅ builds & launches |
 
 > Phase alignment: built against `docs/superpowers/specs/2026-06-20-local-rust-code-agent-design.md`.
 > The IPC transport was implemented ahead of the spec's Phase 2 ADR (named pipe vs
@@ -78,6 +78,22 @@ cargo test            # all crates
 cargo fmt --check     # formatting gate
 cargo run -p agent-runtime --example live_smoke   # needs a local model on :1234
 ```
+
+## Desktop UI (Tauri)
+
+Per the architecture, the UI is a **Tauri** WebView in the **same process** as the Rust
+kernel (not a separate WPF/Electron process) — one trusted boundary, no permission
+split. The frontend has no system access; it only invokes Tauri commands
+(`start_task`/`approve`/`deny`/`cancel`) and renders streamed `server-event` payloads
+that reuse the IPC `ServerEvent` shapes. The socket transport (`ipc_server` +
+`agent-host`) is retained as an optional headless/CLI surface.
+
+```sh
+cargo run --manifest-path crates/agent-ui/Cargo.toml    # needs a local model on :1234
+```
+
+Three columns: tasks/history · execution log · approval card + status. Approval-gated
+calls (writes, shell, external) surface a card with Approve/Deny before running.
 
 ## Running the headless host
 

@@ -6,4 +6,7 @@ members = [
     "crates/n8n-client",
     "crates/secret-store",
 ]
+# The Tauri app is built on demand; excluding it keeps its large dependency tree out of
+# the core `cargo test` loop. Build with --manifest-path crates/agent-ui/Cargo.toml.
+exclude = ["crates/agent-ui"]
 resolver = "2"

@@ -1,0 +1,217 @@
+//! Tauri desktop shell. The frontend is a WebView (no system permissions); every
+//! action goes through Tauri commands into the Rust security kernel, exactly as the
+//! architecture requires (single trusted boundary, model has no execution rights).
+//!
+//! This reuses the agent-runtime IPC *contract* (the ClientRequest/ServerEvent shapes)
+//! but the transport is in-process Tauri invoke/emit rather than a socket — so there is
+//! no separate UI process. Commands map to start/approve/deny/cancel; the backend emits
+//! `server-event` payloads (tool_status / approval_request / result / error) the same
+//! way the socket server does.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::time::Duration;
+
+use agent_core::{ApprovalCard, ConnectorCapability};
+use agent_runtime::config::ProviderKindConfig;
+use agent_runtime::{
+    AgentOutcome, AgentSession, CompositeExecutor, Config, LlamaProvider, ShellExecutor,
+    ToolRegistry, ToolSpec, WorkspaceExecutor,
+};
+use serde_json::{Value, json};
+use tauri::{AppHandle, Emitter, State};
+use tokio::sync::Mutex;
+
+type HostSession = AgentSession<LlamaProvider, CompositeExecutor>;
+
+const DEFAULT_CONFIG: &str = r#"
+[workspace]
+root = "."
+[model]
+default = "qwen-local"
+[[model.providers]]
+id = "qwen-local"
+kind = "local"
+endpoint = "http://127.0.0.1:1234"
+model = "qwen/qwen3.6-35b-a3b"
+"#;
+
+struct AppState {
+    config: Config,
+    session: Mutex<Option<HostSession>>,
+    emitted: Mutex<usize>,
+}
+
+#[tauri::command]
+async fn start_task(app: AppHandle, state: State<'_, AppState>, task: String) -> Result<(), String> {
+    let mut session = build_session(&state.config).map_err(|e| e.to_string())?;
+    *state.emitted.lock().await = 0;
+    let outcome = session.start(&task).await.map_err(|e| e.to_string())?;
+    emit_outcome(&app, &state, &outcome).await;
+    *state.session.lock().await = Some(session);
+    Ok(())
+}
+
+#[tauri::command]
+async fn approve(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let mut guard = state.session.lock().await;
+    let session = guard.as_mut().ok_or("no active session")?;
+    let outcome = session.approve().await.map_err(|e| e.to_string())?;
+    emit_outcome(&app, &state, &outcome).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn deny(app: AppHandle, state: State<'_, AppState>, reason: String) -> Result<(), String> {
+    let mut guard = state.session.lock().await;
+    let session = guard.as_mut().ok_or("no active session")?;
+    let outcome = session.deny(&reason).await.map_err(|e| e.to_string())?;
+    emit_outcome(&app, &state, &outcome).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn cancel(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let mut guard = state.session.lock().await;
+    if let Some(session) = guard.as_mut() {
+        session.cancel().map_err(|e| e.to_string())?;
+    }
+    let _ = app.emit("server-event", json!({ "type": "cancelled" }));
+    Ok(())
+}
+
+/// Emit newly recorded audit entries as `tool_status`, then the terminal/pause event —
+/// the same translation the socket server performs.
+async fn emit_outcome(app: &AppHandle, state: &AppState, outcome: &AgentOutcome) {
+    let audit = outcome.audit();
+    let mut emitted = state.emitted.lock().await;
+    for record in &audit[*emitted..] {
+        let _ = app.emit(
+            "server-event",
+            json!({
+                "type": "tool_status",
+                "tool": record.tool,
+                "action": record.action,
+                "decision": record.decision,
+                "detail": record.detail,
+            }),
+        );
+    }
+    *emitted = audit.len();
+
+    let event = match outcome {
+        AgentOutcome::Responded { response, .. } => json!({"type":"result","response":response}),
+        AgentOutcome::AwaitingApproval { card, .. } => {
+            json!({"type":"approval_request","card": card_to_value(card)})
+        }
+        AgentOutcome::Failed { reason, .. } => json!({"type":"error","message":reason}),
+    };
+    let _ = app.emit("server-event", event);
+}
+
+fn card_to_value(card: &ApprovalCard) -> Value {
+    json!({
+        "tool": card.tool,
+        "action": card.action,
+        "parameters": card.parameters,
+        "risk": card.risk,
+        "reasons": card.reasons,
+    })
+}
+
+fn build_session(config: &Config) -> anyhow::Result<HostSession> {
+    let root = config.workspace.root.clone();
+    let provider = config
+        .model
+        .providers
+        .iter()
+        .find(|p| p.id == config.model.default)
+        .expect("validated: default model exists");
+    if provider.kind != ProviderKindConfig::Local {
+        anyhow::bail!("the UI MVP supports a local default provider");
+    }
+    let model = LlamaProvider::new(&provider.endpoint, &provider.model, 0.1);
+    let registry = build_registry(&root);
+    let executor = CompositeExecutor::new()
+        .route("fs", WorkspaceExecutor::new(&root)?)
+        .route("shell", ShellExecutor::new(&root, Duration::from_secs(30)));
+    Ok(AgentSession::new(model, registry, executor))
+}
+
+fn build_registry(root: &str) -> ToolRegistry {
+    let read_only = Some(ConnectorCapability::read_only());
+    let local_write = Some(ConnectorCapability {
+        declared_read_only: false,
+        has_external_side_effect: false,
+    });
+    let mut registry = ToolRegistry::with_workspace(root);
+    registry
+        .register(ToolSpec {
+            function_name: "list_files".into(),
+            tool: "fs".into(),
+            action: "list".into(),
+            description: "List every file in the workspace.".into(),
+            capability: read_only,
+            uses_workspace: false,
+            parameters_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
+        })
+        .register(ToolSpec {
+            function_name: "read_file".into(),
+            tool: "fs".into(),
+            action: "read".into(),
+            description: "Read a workspace file by relative path.".into(),
+            capability: read_only,
+            uses_workspace: true,
+            parameters_schema: json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}),
+        })
+        .register(ToolSpec {
+            function_name: "search_text".into(),
+            tool: "fs".into(),
+            action: "search".into(),
+            description: "Find files whose contents contain a substring.".into(),
+            capability: read_only,
+            uses_workspace: false,
+            parameters_schema: json!({"type":"object","properties":{"needle":{"type":"string"}},"required":["needle"],"additionalProperties":false}),
+        })
+        .register(ToolSpec {
+            function_name: "apply_patch".into(),
+            tool: "fs".into(),
+            action: "patch".into(),
+            description: "Replace an exact unique substring in a workspace file.".into(),
+            capability: local_write,
+            uses_workspace: true,
+            parameters_schema: json!({"type":"object","properties":{"path":{"type":"string"},"expected":{"type":"string"},"replacement":{"type":"string"}},"required":["path","expected","replacement"],"additionalProperties":false}),
+        })
+        .register(ToolSpec {
+            function_name: "run_shell".into(),
+            tool: "shell".into(),
+            action: "run".into(),
+            description: "Run a shell command in the workspace.".into(),
+            capability: local_write,
+            uses_workspace: false,
+            parameters_schema: json!({"type":"object","properties":{"command":{"type":"string"}},"required":["command"],"additionalProperties":false}),
+        });
+    registry
+}
+
+fn load_config() -> Config {
+    let source = std::env::var("AGENT_CONFIG")
+        .ok()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .or_else(|| std::fs::read_to_string("agent.toml").ok())
+        .unwrap_or_else(|| DEFAULT_CONFIG.to_owned());
+    Config::from_toml(&source).expect("valid agent configuration")
+}
+
+fn main() {
+    let config = load_config();
+    tauri::Builder::default()
+        .manage(AppState {
+            config,
+            session: Mutex::new(None),
+            emitted: Mutex::new(0),
+        })
+        .invoke_handler(tauri::generate_handler![start_task, approve, deny, cancel])
+        .run(tauri::generate_context!())
+        .expect("failed to launch the desktop agent");
+}

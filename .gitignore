@@ -2,3 +2,5 @@
 /target*/
 /.cargo-target/
 /.cargo-target*/
+
+/.host-demo/

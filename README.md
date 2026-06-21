@@ -36,6 +36,8 @@ crates/
 | MCP read-only tools (Phase A: capability from local catalog, gated) | ✅ |
 | Prompt fragment system (versioned, core fragments protected) | ✅ |
 | Skills (manifest checksum, tool-subset grants, gated at dispatch) | ✅ |
+| TOML configuration (endpoints/policy/MCP/search as config) | ✅ |
+| Headless host binary (config → tools → IPC socket) | ✅ |
 | n8n workflow client (contract-validated, transport-abstracted) | ✅ |
 | IPC protocol + length-delimited JSON codec | ✅ |
 | IPC transport binding (localhost socket + generic streams) | ✅ |
@@ -76,6 +78,21 @@ cargo test            # all crates
 cargo fmt --check     # formatting gate
 cargo run -p agent-runtime --example live_smoke   # needs a local model on :1234
 ```
+
+## Running the headless host
+
+`agent-host` loads a TOML config, wires the model gateway and the fs/shell tools through
+the policy gate, and serves sessions over the IPC socket — no GUI needed. A UI or any
+socket client connects and exchanges `ClientRequest`/`ServerEvent` length-delimited JSON
+frames.
+
+```sh
+cargo run -p agent-host -- agent.toml 127.0.0.1:8771    # needs a local model on :1234
+```
+
+A client sends `{"type":"start_task","task":"..."}` and receives streamed `tool_status`
+events and a final `result`. Verified end to end against a live Qwen model: the model
+listed and read workspace files through the policy gate and answered correctly.
 
 ## Remaining work toward a shippable v1
 

@@ -6,6 +6,7 @@ pub mod agent;
 pub mod dispatch;
 pub mod egress_guard;
 pub mod executor;
+pub mod git_changeset;
 pub mod ipc;
 pub mod ipc_server;
 pub mod model;
@@ -16,6 +17,7 @@ pub use agent::{AgentOutcome, AgentSession, DispatchRecord};
 pub use dispatch::{Dispatch, ToolExecutor, ToolRegistry, ToolSpec, dispatch_tool_call};
 pub use egress_guard::{EgressDecision, SecretFinding, screen as screen_egress};
 pub use executor::WorkspaceExecutor;
+pub use git_changeset::GitChangeSet;
 pub use ipc::{ClientRequest, FrameDecoder, ServerEvent, encode};
 pub use ipc_server::{serve, serve_tcp_once};
 pub use model::{

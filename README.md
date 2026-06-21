@@ -27,11 +27,20 @@ crates/
 | Write executor `apply_patch` (TOCTOU-safe, reparse-point rejecting) | ✅ |
 | Resumable approval (grant/deny, mid-turn) | ✅ |
 | Classification-based routing + cloud egress approval | ✅ |
+| Content-level egress secret scanning (outbound payloads) | ✅ |
+| Secret-store indirection (`SecretString`, redacted; DPAPI backend pending) | ✅ |
+| Git change-set (base revision, diff, discard, compare) | ✅ |
 | n8n workflow client (contract-validated, transport-abstracted) | ✅ |
 | IPC protocol + length-delimited JSON codec | ✅ |
 | IPC transport binding (localhost socket + generic streams) | ✅ |
 | Async `ToolExecutor`; n8n as a policy-gated async tool | ✅ |
 | WPF desktop UI | ⏳ not built here (no .NET toolchain in this environment) |
+
+> Phase alignment: built against `docs/superpowers/specs/2026-06-20-local-rust-code-agent-design.md`.
+> The IPC transport was implemented ahead of the spec's Phase 2 ADR (named pipe vs
+> localhost socket); it is stream-generic so the ADR can still choose the binding.
+> Crate layout is coarser than the spec (transport lives in `agent-runtime`, not a
+> separate `agent-api`); `secret-store` is split out per the spec.
 
 Verified end to end: `examples/live_smoke.rs` runs the full stack against a live Qwen
 server — the model lists and reads files through the policy gate and answers correctly

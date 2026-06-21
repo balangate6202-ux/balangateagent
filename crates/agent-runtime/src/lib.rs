@@ -23,3 +23,4 @@ pub use model::{
 };
 pub use n8n_executor::N8nExecutor;
 pub use routing::{EgressCard, ModelRouter, ProviderConfig, RouteOutcome};
+pub use secret_store::{EnvSecretStore, MapSecretStore, SecretRef, SecretStore, SecretString};

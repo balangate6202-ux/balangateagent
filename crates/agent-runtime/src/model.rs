@@ -7,6 +7,7 @@
 use std::collections::VecDeque;
 
 use anyhow::{Result, anyhow};
+use secret_store::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -246,7 +247,7 @@ pub struct CloudProvider {
     client: reqwest::Client,
     endpoint: String,
     model: String,
-    api_key: String,
+    api_key: SecretString,
     temperature: f64,
 }
 
@@ -254,14 +255,14 @@ impl CloudProvider {
     pub fn new(
         endpoint: impl Into<String>,
         model: impl Into<String>,
-        api_key: impl Into<String>,
+        api_key: SecretString,
         temperature: f64,
     ) -> Self {
         Self {
             client: reqwest::Client::new(),
             endpoint: endpoint.into().trim_end_matches('/').to_owned(),
             model: model.into(),
-            api_key: api_key.into(),
+            api_key,
             temperature,
         }
     }
@@ -283,7 +284,7 @@ impl Model for CloudProvider {
         async move {
             let response = client
                 .post(format!("{endpoint}/v1/chat/completions"))
-                .bearer_auth(api_key)
+                .bearer_auth(api_key.expose())
                 .json(&serde_json::json!({
                     "model": model,
                     "messages": messages,

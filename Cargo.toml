@@ -1,3 +1,8 @@
 [workspace]
-members = ["crates/agent-core", "crates/agent-runtime", "crates/n8n-client"]
+members = [
+    "crates/agent-core",
+    "crates/agent-runtime",
+    "crates/n8n-client",
+    "crates/secret-store",
+]
 resolver = "2"

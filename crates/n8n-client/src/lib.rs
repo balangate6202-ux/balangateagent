@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::future::Future;
 
 use anyhow::{Result, anyhow};
+use secret_store::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -159,15 +160,17 @@ fn parse_status(response: &Value) -> ExecutionStatus {
     }
 }
 
-/// HTTP transport against a local n8n base URL, with an optional API key header.
+/// HTTP transport against a local n8n base URL, with an optional API key header. The
+/// key is held as a `SecretString` so it cannot leak through `Debug`/logs; it is only
+/// revealed when set on the request header.
 pub struct HttpTransport {
     client: reqwest::Client,
     base_url: String,
-    api_key: Option<String>,
+    api_key: Option<SecretString>,
 }
 
 impl HttpTransport {
-    pub fn new(base_url: impl Into<String>, api_key: Option<String>) -> Self {
+    pub fn new(base_url: impl Into<String>, api_key: Option<SecretString>) -> Self {
         Self {
             client: reqwest::Client::new(),
             base_url: base_url.into().trim_end_matches('/').to_owned(),
@@ -180,7 +183,7 @@ impl HttpTransport {
             .client
             .request(method, format!("{}{path}", self.base_url));
         match &self.api_key {
-            Some(key) => builder.header("X-N8N-API-KEY", key),
+            Some(key) => builder.header("X-N8N-API-KEY", key.expose()),
             None => builder,
         }
     }

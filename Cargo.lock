@@ -21,6 +21,7 @@ dependencies = [
  "n8n-client",
  "regex",
  "reqwest",
+ "secret-store",
  "serde",
  "serde_json",
  "tempfile",
@@ -584,6 +585,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "reqwest",
+ "secret-store",
  "serde",
  "serde_json",
  "thiserror",
@@ -855,6 +857,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "91c1b7e4904c873ef0710c1f407dde2e6287de2bebc1bbbf7d430bb7cbffd939"
 dependencies = [
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "secret-store"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
 ]
 
 [[package]]

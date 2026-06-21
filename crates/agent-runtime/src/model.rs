@@ -239,6 +239,74 @@ impl Model for LlamaProvider {
     }
 }
 
+/// Adapter for a cloud OpenAI-compatible endpoint. Same wire protocol as the local
+/// provider plus bearer authentication. Selecting this provider does not by itself
+/// transmit data — the router's egress approval must be cleared first (see `routing`).
+pub struct CloudProvider {
+    client: reqwest::Client,
+    endpoint: String,
+    model: String,
+    api_key: String,
+    temperature: f64,
+}
+
+impl CloudProvider {
+    pub fn new(
+        endpoint: impl Into<String>,
+        model: impl Into<String>,
+        api_key: impl Into<String>,
+        temperature: f64,
+    ) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            endpoint: endpoint.into().trim_end_matches('/').to_owned(),
+            model: model.into(),
+            api_key: api_key.into(),
+            temperature,
+        }
+    }
+}
+
+impl Model for CloudProvider {
+    fn complete(
+        &mut self,
+        messages: &[ChatMessage],
+        tools: &Value,
+    ) -> impl std::future::Future<Output = Result<AssistantTurn>> + Send {
+        let endpoint = self.endpoint.clone();
+        let model = self.model.clone();
+        let client = self.client.clone();
+        let api_key = self.api_key.clone();
+        let temperature = self.temperature;
+        let messages = messages.to_vec();
+        let tools = tools.clone();
+        async move {
+            let response = client
+                .post(format!("{endpoint}/v1/chat/completions"))
+                .bearer_auth(api_key)
+                .json(&serde_json::json!({
+                    "model": model,
+                    "messages": messages,
+                    "temperature": temperature,
+                    "stream": false,
+                    "tools": tools,
+                    "tool_choice": "auto",
+                }))
+                .send()
+                .await?;
+
+            if !response.status().is_success() {
+                let status = response.status();
+                let body = response.text().await?;
+                return Err(anyhow!("cloud endpoint returned HTTP {status}: {body}"));
+            }
+
+            let response = response.json::<Value>().await?;
+            assistant_turn_from_response(&response)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::assistant_turn_from_response;

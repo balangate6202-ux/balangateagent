@@ -6,8 +6,12 @@ pub mod agent;
 pub mod dispatch;
 pub mod executor;
 pub mod model;
+pub mod routing;
 
 pub use agent::{AgentOutcome, AgentSession, DispatchRecord};
 pub use dispatch::{Dispatch, ToolExecutor, ToolRegistry, ToolSpec, dispatch_tool_call};
 pub use executor::WorkspaceExecutor;
-pub use model::{AssistantTurn, ChatMessage, LlamaProvider, Model, ScriptedModel, WireToolCall};
+pub use model::{
+    AssistantTurn, ChatMessage, CloudProvider, LlamaProvider, Model, ScriptedModel, WireToolCall,
+};
+pub use routing::{EgressCard, ModelRouter, ProviderConfig, RouteOutcome};

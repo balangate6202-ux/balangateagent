@@ -17,8 +17,16 @@ use crate::model::WireFunction;
 /// Executes an allowed tool call. Implementations must still treat path validation
 /// as advisory and re-bind validation to use at execution time (see
 /// `SECURITY_EXECUTION_NOTES.md`); the policy gate is necessary, not sufficient.
+///
+/// `execute` is async so connectors that perform I/O (HTTP to n8n, cloud calls) share
+/// one seam with synchronous executors, which return a ready future.
 pub trait ToolExecutor {
-    fn execute(&self, tool: &str, action: &str, parameters: &Value) -> Result<Value, String>;
+    fn execute(
+        &self,
+        tool: &str,
+        action: &str,
+        parameters: &Value,
+    ) -> impl std::future::Future<Output = Result<Value, String>> + Send;
 }
 
 /// Static description of one tool the model may call, including the security
@@ -101,10 +109,10 @@ pub enum Dispatch {
 /// Map and gate a single model tool call. Returns `Failed`/`Denied` rather than
 /// panicking on a malformed or unknown call so the agent can feed the reason back
 /// to the model.
-pub fn dispatch_tool_call(
+pub async fn dispatch_tool_call<E: ToolExecutor>(
     call: &WireFunction,
     registry: &ToolRegistry,
-    executor: &dyn ToolExecutor,
+    executor: &E,
     model_explanation: Option<String>,
 ) -> Dispatch {
     let Some(spec) = registry.get(&call.name) else {
@@ -136,7 +144,10 @@ pub fn dispatch_tool_call(
     let decision = evaluate_invocation(&invocation, spec.capability);
     match &decision {
         PolicyDecision::Allow { .. } => {
-            match executor.execute(&spec.tool, &spec.action, &parameters) {
+            match executor
+                .execute(&spec.tool, &spec.action, &parameters)
+                .await
+            {
                 Ok(result) => Dispatch::Executed { result },
                 Err(error) => Dispatch::Failed { error },
             }

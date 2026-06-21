@@ -21,9 +21,14 @@ impl RecordingExecutor {
 }
 
 impl ToolExecutor for RecordingExecutor {
-    fn execute(&self, tool: &str, _action: &str, _parameters: &Value) -> Result<Value, String> {
+    fn execute(
+        &self,
+        tool: &str,
+        _action: &str,
+        _parameters: &Value,
+    ) -> impl std::future::Future<Output = Result<Value, String>> + Send {
         self.calls.lock().unwrap().push(tool.to_string());
-        Ok(json!({ "ran": tool }))
+        std::future::ready(Ok(json!({ "ran": tool })))
     }
 }
 

@@ -229,8 +229,10 @@ fn required_str<'a>(parameters: &'a Value, key: &str) -> Result<&'a str, String>
         .ok_or_else(|| format!("argument {key:?} must be a string"))
 }
 
-impl ToolExecutor for WorkspaceExecutor {
-    fn execute(&self, tool: &str, action: &str, parameters: &Value) -> Result<Value, String> {
+impl WorkspaceExecutor {
+    /// The synchronous implementation; filesystem work is fast and local. Wrapped in a
+    /// ready future by the async `ToolExecutor` impl.
+    fn run(&self, tool: &str, action: &str, parameters: &Value) -> Result<Value, String> {
         match (tool, action) {
             ("fs", "list") => Ok(json!({ "files": self.list_files()? })),
             ("fs", "read") => {
@@ -246,6 +248,17 @@ impl ToolExecutor for WorkspaceExecutor {
             ),
             _ => Err(format!("unsupported tool action {tool}.{action}")),
         }
+    }
+}
+
+impl ToolExecutor for WorkspaceExecutor {
+    fn execute(
+        &self,
+        tool: &str,
+        action: &str,
+        parameters: &Value,
+    ) -> impl std::future::Future<Output = Result<Value, String>> + Send {
+        std::future::ready(self.run(tool, action, parameters))
     }
 }
 
@@ -267,16 +280,14 @@ mod tests {
         let ws = workspace();
         let exec = WorkspaceExecutor::new(ws.path()).unwrap();
 
-        let listed = exec.execute("fs", "list", &json!({})).unwrap();
+        let listed = exec.run("fs", "list", &json!({})).unwrap();
         assert_eq!(listed["files"], json!(["a.rs", "nested/b.rs"]));
 
-        let read = exec
-            .execute("fs", "read", &json!({"path": "a.rs"}))
-            .unwrap();
+        let read = exec.run("fs", "read", &json!({"path": "a.rs"})).unwrap();
         assert_eq!(read["content"], "fn sum() {}\n");
 
         let found = exec
-            .execute("fs", "search", &json!({"needle": "total"}))
+            .run("fs", "search", &json!({"needle": "total"}))
             .unwrap();
         assert_eq!(found["matches"], json!(["nested/b.rs"]));
     }
@@ -286,7 +297,7 @@ mod tests {
         let ws = workspace();
         let exec = WorkspaceExecutor::new(ws.path()).unwrap();
         assert!(
-            exec.execute("fs", "read", &json!({"path": "../escape"}))
+            exec.run("fs", "read", &json!({"path": "../escape"}))
                 .is_err()
         );
     }
@@ -295,10 +306,7 @@ mod tests {
     fn rejects_unsupported_action() {
         let ws = workspace();
         let exec = WorkspaceExecutor::new(ws.path()).unwrap();
-        assert!(
-            exec.execute("fs", "write", &json!({"path": "a.rs"}))
-                .is_err()
-        );
+        assert!(exec.run("fs", "write", &json!({"path": "a.rs"})).is_err());
     }
 
     #[test]
@@ -306,7 +314,7 @@ mod tests {
         let ws = workspace();
         let exec = WorkspaceExecutor::new(ws.path()).unwrap();
         let result = exec
-            .execute(
+            .run(
                 "fs",
                 "patch",
                 &json!({"path": "a.rs", "expected": "fn sum()", "replacement": "fn total()"}),
@@ -325,7 +333,7 @@ mod tests {
         fs::write(ws.path().join("dup.txt"), "x x").unwrap();
         let exec = WorkspaceExecutor::new(ws.path()).unwrap();
         assert!(
-            exec.execute(
+            exec.run(
                 "fs",
                 "patch",
                 &json!({"path": "dup.txt", "expected": "x", "replacement": "y"}),
@@ -344,7 +352,7 @@ mod tests {
         let ws = workspace();
         let exec = WorkspaceExecutor::new(ws.path()).unwrap();
         assert!(
-            exec.execute(
+            exec.run(
                 "fs",
                 "patch",
                 &json!({"path": "../escape.txt", "expected": "a", "replacement": "b"}),
@@ -376,7 +384,7 @@ mod tests {
         assert!(status.success());
         let exec = WorkspaceExecutor::new(&workspace).unwrap();
         assert!(
-            exec.execute(
+            exec.run(
                 "fs",
                 "patch",
                 &json!({"path": "link/secret.txt", "expected": "secret", "replacement": "leaked"}),

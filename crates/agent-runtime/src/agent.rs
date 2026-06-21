@@ -143,7 +143,7 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
         // The human grant is the authorization, so execute directly rather than
         // re-running the gate (which would deny/re-prompt). Re-resolve the spec and
         // arguments so a malformed call still fails safely instead of panicking.
-        let result = self.execute_authorized(&call);
+        let result = self.execute_authorized(&call).await;
         self.record_and_answer(&call, result);
         self.state =
             transition(self.state, TaskEvent::ApprovalGranted).map_err(anyhow::Error::msg)?;
@@ -181,7 +181,7 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
         loop {
             while let Some(call) = self.pending.front().cloned() {
                 let dispatch =
-                    dispatch_tool_call(&call.function, &self.registry, &self.executor, None);
+                    dispatch_tool_call(&call.function, &self.registry, &self.executor, None).await;
                 if let Dispatch::NeedsApproval { card } = dispatch {
                     let (tool, action) = self.tool_action(&call);
                     self.audit.push(DispatchRecord {
@@ -218,7 +218,7 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
         }
     }
 
-    fn execute_authorized(&self, call: &WireToolCall) -> Dispatch {
+    async fn execute_authorized(&self, call: &WireToolCall) -> Dispatch {
         let Some(spec) = self.registry.get(&call.function.name) else {
             return Dispatch::Denied {
                 reason: format!("unknown tool {:?}", call.function.name),
@@ -236,7 +236,11 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
                 }
             }
         };
-        match self.executor.execute(&spec.tool, &spec.action, &parameters) {
+        match self
+            .executor
+            .execute(&spec.tool, &spec.action, &parameters)
+            .await
+        {
             Ok(result) => Dispatch::Executed { result },
             Err(error) => Dispatch::Failed { error },
         }

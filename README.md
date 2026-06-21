@@ -29,8 +29,8 @@ crates/
 | Classification-based routing + cloud egress approval | ✅ |
 | n8n workflow client (contract-validated, transport-abstracted) | ✅ |
 | IPC protocol + length-delimited JSON codec | ✅ |
-| IPC transport binding (named pipe / localhost socket) | ⏳ not yet wired |
-| n8n executor integration (needs an async `ToolExecutor`) | ⏳ |
+| IPC transport binding (localhost socket + generic streams) | ✅ |
+| Async `ToolExecutor`; n8n as a policy-gated async tool | ✅ |
 | WPF desktop UI | ⏳ not built here (no .NET toolchain in this environment) |
 
 Verified end to end: `examples/live_smoke.rs` runs the full stack against a live Qwen
@@ -64,12 +64,13 @@ cargo run -p agent-runtime --example live_smoke   # needs a local model on :1234
 
 ## Remaining work toward a shippable v1
 
-- **IPC transport**: bind the `ipc` codec to a concrete transport. The codec is
-  transport-agnostic on purpose; the leading candidate is a localhost socket with SSE-
-  style streaming (simpler to test and debug than a custom named-pipe protocol), with a
-  named pipe as a hardening option.
-- **Async tool executor**: the current `ToolExecutor` is synchronous (fine for fs). An
-  async variant lets the n8n client run as a gated tool (workflow start = L3 approval).
 - **WPF UI**: the three-column workspace (history/queue, conversation/plan, approvals/
-  diff/status) consuming the `ServerEvent` stream and sending `ClientRequest`s. Not
-  built in this environment; the IPC contract in `agent-runtime::ipc` is its interface.
+  diff/status) consuming the `ServerEvent` stream and sending `ClientRequest`s over the
+  IPC transport. Not built in this environment (no .NET toolchain); the contract in
+  `agent-runtime::ipc` plus the `ipc_server::serve` loop is its complete interface.
+- **Token streaming**: `ServerEvent::Token` is defined but not emitted — the model
+  gateway returns whole turns. A streaming gateway slots into the existing serve loop.
+- **Composite executor**: an agent that uses both filesystem and n8n tools at once
+  needs an executor that routes by tool name to `WorkspaceExecutor` / `N8nExecutor`.
+- **named-pipe transport**: `serve` is stream-generic; a Windows named-pipe binding can
+  be added alongside `serve_tcp_once` as a hardening option.

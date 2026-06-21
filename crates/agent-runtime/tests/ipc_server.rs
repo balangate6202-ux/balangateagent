@@ -9,8 +9,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[derive(Clone, Default)]
 struct OkExecutor;
 impl ToolExecutor for OkExecutor {
-    fn execute(&self, tool: &str, _action: &str, _params: &Value) -> Result<Value, String> {
-        Ok(json!({ "ran": tool }))
+    fn execute(
+        &self,
+        tool: &str,
+        _action: &str,
+        _params: &Value,
+    ) -> impl std::future::Future<Output = Result<Value, String>> + Send {
+        std::future::ready(Ok(json!({ "ran": tool })))
     }
 }
 

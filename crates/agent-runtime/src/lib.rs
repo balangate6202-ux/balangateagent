@@ -8,6 +8,7 @@ pub mod executor;
 pub mod ipc;
 pub mod ipc_server;
 pub mod model;
+pub mod n8n_executor;
 pub mod routing;
 
 pub use agent::{AgentOutcome, AgentSession, DispatchRecord};
@@ -18,4 +19,5 @@ pub use ipc_server::{serve, serve_tcp_once};
 pub use model::{
     AssistantTurn, ChatMessage, CloudProvider, LlamaProvider, Model, ScriptedModel, WireToolCall,
 };
+pub use n8n_executor::N8nExecutor;
 pub use routing::{EgressCard, ModelRouter, ProviderConfig, RouteOutcome};

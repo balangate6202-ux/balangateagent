@@ -3,12 +3,14 @@
 //! a tool executor for a call the policy gate denies.
 
 pub mod agent;
+pub mod composite;
 pub mod dispatch;
 pub mod egress_guard;
 pub mod executor;
 pub mod git_changeset;
 pub mod ipc;
 pub mod ipc_server;
+pub mod mcp;
 pub mod model;
 pub mod n8n_executor;
 pub mod routing;
@@ -16,12 +18,14 @@ pub mod search;
 pub mod shell;
 
 pub use agent::{AgentOutcome, AgentSession, DispatchRecord};
+pub use composite::{CompositeExecutor, DynToolExecutor};
 pub use dispatch::{Dispatch, ToolExecutor, ToolRegistry, ToolSpec, dispatch_tool_call};
 pub use egress_guard::{EgressDecision, SecretFinding, screen as screen_egress};
 pub use executor::WorkspaceExecutor;
 pub use git_changeset::GitChangeSet;
 pub use ipc::{ClientRequest, FrameDecoder, ServerEvent, encode};
 pub use ipc_server::{serve, serve_tcp_once};
+pub use mcp::{McpCapabilityCatalog, McpExecutor, McpToolSpec, McpTransport, register_mcp_tools};
 pub use model::{
     AssistantTurn, ChatMessage, CloudProvider, LlamaProvider, Model, ScriptedModel, WireToolCall,
 };

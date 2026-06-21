@@ -21,13 +21,6 @@ use crate::model::{ChatMessage, Model, WireToolCall};
 
 const MAX_TURNS: u32 = 12;
 
-const SYSTEM_PROMPT: &str = "You are a coding agent working inside an authorized workspace. \
-Use the provided tools to inspect the project and apply edits; do not answer from memory. \
-Locate code with the listing or search tools, read the file, then edit it. Call one tool at \
-a time. When the task is complete, reply with a short plain-text confirmation and no tool call. \
-If a tool call is denied, do not retry the same call; adjust your approach or explain why you \
-cannot proceed.";
-
 /// One entry in the task audit trail: what the model tried and what the gate decided.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DispatchRecord {
@@ -78,6 +71,10 @@ pub struct AgentSession<M, E> {
     registry: ToolRegistry,
     executor: E,
     tools: Value,
+    system_prompt: String,
+    /// When a skill is active, only these tool function names may be called; others are
+    /// denied at dispatch even though they remain in the registry.
+    allowed_tools: Option<Vec<String>>,
     transcript: Vec<ChatMessage>,
     audit: Vec<DispatchRecord>,
     state: TaskState,
@@ -90,11 +87,47 @@ pub struct AgentSession<M, E> {
 impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
     pub fn new(model: M, registry: ToolRegistry, executor: E) -> Self {
         let tools = registry.schema();
+        let system_prompt = crate::prompt::PromptAssembler::defaults().assemble();
+        Self::build(model, registry, executor, tools, system_prompt, None)
+    }
+
+    /// Construct a session with a skill active: its prompt fragments are appended and
+    /// the advertised tools are restricted to the skill's grants. Fails if the skill
+    /// does not validate (bad checksum, unknown grant, core-fragment conflict, secret).
+    pub fn with_skill(
+        model: M,
+        registry: ToolRegistry,
+        executor: E,
+        skill: &crate::skill::SkillManifest,
+    ) -> Result<Self> {
+        let base = crate::prompt::PromptAssembler::defaults();
+        let (system_prompt, tools) =
+            crate::skill::activate(skill, &registry, &base).map_err(anyhow::Error::msg)?;
+        Ok(Self::build(
+            model,
+            registry,
+            executor,
+            tools,
+            system_prompt,
+            Some(skill.tool_grants.clone()),
+        ))
+    }
+
+    fn build(
+        model: M,
+        registry: ToolRegistry,
+        executor: E,
+        tools: Value,
+        system_prompt: String,
+        allowed_tools: Option<Vec<String>>,
+    ) -> Self {
         Self {
             model,
             registry,
             executor,
             tools,
+            system_prompt,
+            allowed_tools,
             transcript: Vec::new(),
             audit: Vec::new(),
             state: TaskState::Planning,
@@ -117,7 +150,7 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
             bail!("session has already started");
         }
         self.transcript = vec![
-            ChatMessage::new("system", SYSTEM_PROMPT),
+            ChatMessage::new("system", self.system_prompt.clone()),
             ChatMessage::new("user", task),
         ];
         self.state = transition(self.state, TaskEvent::Start).map_err(anyhow::Error::msg)?;
@@ -180,6 +213,23 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
     async fn drive(&mut self) -> Result<AgentOutcome> {
         loop {
             while let Some(call) = self.pending.front().cloned() {
+                // An active skill restricts callable tools to its grant set, even
+                // though non-granted tools remain registered.
+                if let Some(allowed) = &self.allowed_tools
+                    && !allowed.iter().any(|g| g == &call.function.name)
+                {
+                    self.pending.pop_front();
+                    self.record_dispatch(
+                        &call,
+                        Dispatch::Denied {
+                            reason: format!(
+                                "tool {:?} is not granted by the active skill",
+                                call.function.name
+                            ),
+                        },
+                    );
+                    continue;
+                }
                 let dispatch =
                     dispatch_tool_call(&call.function, &self.registry, &self.executor, None).await;
                 if let Dispatch::NeedsApproval { card } = dispatch {

@@ -34,6 +34,8 @@ crates/
 | Shell tool (approval-gated, risk-ranked, deadline + cwd confinement) | ✅ |
 | Composite executor (route fs/web/shell/n8n/MCP in one session) | ✅ |
 | MCP read-only tools (Phase A: capability from local catalog, gated) | ✅ |
+| Prompt fragment system (versioned, core fragments protected) | ✅ |
+| Skills (manifest checksum, tool-subset grants, gated at dispatch) | ✅ |
 | n8n workflow client (contract-validated, transport-abstracted) | ✅ |
 | IPC protocol + length-delimited JSON codec | ✅ |
 | IPC transport binding (localhost socket + generic streams) | ✅ |
@@ -83,10 +85,10 @@ cargo run -p agent-runtime --example live_smoke   # needs a local model on :1234
   `agent-runtime::ipc` plus the `ipc_server::serve` loop is its complete interface.
 - **Token streaming**: `ServerEvent::Token` is defined but not emitted — the model
   gateway returns whole turns. A streaming gateway slots into the existing serve loop.
-- **MCP Phase B/C and skills**: read-only MCP tools are in (`mcp` module); skills and
-  side-effecting MCP follow per `docs/superpowers/specs/2026-06-21-mcp-and-skills-integration.md`.
 - **MCP transport**: `McpTransport` is implemented for tests via a mock; the stdio /
-  HTTP transport to a real MCP server is the remaining binding.
+  HTTP transport to a real MCP server is the remaining binding. Side-effecting MCP
+  tools already work through the approval path (catalogue them with a side-effect
+  capability); only the real transport is outstanding.
 - **named-pipe transport**: `serve` is stream-generic; a Windows named-pipe binding can
   be added alongside `serve_tcp_once` as a hardening option.
 - **DPAPI secret backend**: `SecretStore` is implemented for env/in-memory; the Windows

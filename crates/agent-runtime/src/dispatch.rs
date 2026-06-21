@@ -82,19 +82,34 @@ impl ToolRegistry {
             self.order
                 .iter()
                 .filter_map(|name| self.specs.get(name))
-                .map(|spec| {
-                    serde_json::json!({
-                        "type": "function",
-                        "function": {
-                            "name": spec.function_name,
-                            "description": spec.description,
-                            "parameters": spec.parameters_schema,
-                        }
-                    })
-                })
+                .map(spec_schema)
                 .collect(),
         )
     }
+
+    /// The `tools` array restricted to the given function names (registration order),
+    /// used when a skill grants only a subset of registered tools.
+    pub fn schema_for(&self, function_names: &[String]) -> Value {
+        Value::Array(
+            self.order
+                .iter()
+                .filter(|name| function_names.iter().any(|g| g == *name))
+                .filter_map(|name| self.specs.get(name))
+                .map(spec_schema)
+                .collect(),
+        )
+    }
+}
+
+fn spec_schema(spec: &ToolSpec) -> Value {
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": spec.function_name,
+            "description": spec.description,
+            "parameters": spec.parameters_schema,
+        }
+    })
 }
 
 /// The outcome of gating and (where allowed) executing one tool call.

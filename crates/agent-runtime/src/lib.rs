@@ -7,7 +7,7 @@ pub mod dispatch;
 pub mod executor;
 pub mod model;
 
-pub use agent::{Agent, AgentOutcome, DispatchRecord};
+pub use agent::{AgentOutcome, AgentSession, DispatchRecord};
 pub use dispatch::{Dispatch, ToolExecutor, ToolRegistry, ToolSpec, dispatch_tool_call};
 pub use executor::WorkspaceExecutor;
 pub use model::{AssistantTurn, ChatMessage, LlamaProvider, Model, ScriptedModel, WireToolCall};

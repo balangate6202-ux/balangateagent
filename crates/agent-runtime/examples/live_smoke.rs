@@ -7,7 +7,7 @@
 
 use agent_core::ConnectorCapability;
 use agent_runtime::{
-    Agent, AgentOutcome, LlamaProvider, ToolRegistry, ToolSpec, WorkspaceExecutor,
+    AgentOutcome, AgentSession, LlamaProvider, ToolRegistry, ToolSpec, WorkspaceExecutor,
 };
 use serde_json::json;
 
@@ -53,11 +53,11 @@ async fn main() -> anyhow::Result<()> {
 
     let model = LlamaProvider::new(&endpoint, &model_id, 0.1);
     let executor = WorkspaceExecutor::new(workspace.path())?;
-    let agent = Agent::new(model, registry, executor);
+    let mut session = AgentSession::new(model, registry, executor);
 
     println!("Running live agent against {endpoint} ({model_id})...\n");
-    let outcome = agent
-        .run("What is the project codename? Read the notes file to find out.")
+    let outcome = session
+        .start("What is the project codename? Read the notes file to find out.")
         .await?;
 
     match outcome {

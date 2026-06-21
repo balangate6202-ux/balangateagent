@@ -221,6 +221,27 @@ fn symlinked_parent_outside_workspace_is_denied() {
 }
 
 #[test]
+fn granting_approval_returns_the_task_to_running() {
+    assert_eq!(
+        transition(TaskState::AwaitingApproval, TaskEvent::ApprovalGranted),
+        Ok(TaskState::Running)
+    );
+}
+
+#[test]
+fn denying_approval_returns_the_task_to_running() {
+    assert_eq!(
+        transition(TaskState::AwaitingApproval, TaskEvent::ApprovalDenied),
+        Ok(TaskState::Running)
+    );
+}
+
+#[test]
+fn approval_resolution_is_invalid_outside_awaiting_approval() {
+    assert!(transition(TaskState::Running, TaskEvent::ApprovalGranted).is_err());
+}
+
+#[test]
 fn approval_timeout_suspends_a_running_task() {
     assert_eq!(
         transition(TaskState::AwaitingApproval, TaskEvent::ApprovalTimedOut),

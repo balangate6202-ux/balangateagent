@@ -1,16 +1,23 @@
-//! The agent loop. It drives the model with native tool calling, routes every tool
-//! call through the policy gate (`dispatch`), and advances the `agent_core` task
+//! The agent session. It drives the model with native tool calling, routes every
+//! tool call through the policy gate (`dispatch`), and advances the `agent_core` task
 //! state machine. Allowed calls execute and their results feed back to the model;
 //! denied or failed calls feed their reason back so the model can adapt; a call that
-//! needs approval suspends the task and returns an `ApprovalCard`.
+//! needs approval suspends the session and returns an `ApprovalCard`.
+//!
+//! Unlike a one-shot run, an `AgentSession` is resumable: when it returns
+//! `AwaitingApproval`, the caller inspects the card and calls `approve` (which
+//! authorizes and executes the pending action) or `deny` (which feeds the rejection
+//! back to the model), and the session continues from where it paused.
+
+use std::collections::VecDeque;
 
 use agent_core::{ApprovalCard, TaskEvent, TaskState, transition};
-use anyhow::Result;
+use anyhow::{Result, bail};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::dispatch::{Dispatch, ToolExecutor, ToolRegistry, dispatch_tool_call};
-use crate::model::{ChatMessage, Model};
+use crate::model::{ChatMessage, Model, WireToolCall};
 
 const MAX_TURNS: u32 = 12;
 
@@ -30,9 +37,10 @@ pub struct DispatchRecord {
     pub detail: String,
 }
 
-/// The terminal (for this turn batch) result of running the agent. `Responded` means
-/// the model finished with a text answer and the task advanced to `Verifying`; the
-/// verification phase itself is a documented post-V1 step, not yet wired.
+/// The result of running the session up to its next pause or terminal state.
+/// `Responded` means the model finished with a text answer and the task advanced to
+/// `Verifying` (the verification phase itself is a documented post-V1 step).
+/// `AwaitingApproval` means a tool call needs a human decision; call `approve`/`deny`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentOutcome {
     Responded {
@@ -52,119 +60,265 @@ pub enum AgentOutcome {
     },
 }
 
-pub struct Agent<M, E> {
+/// A resumable agent run. Holds the model, the tool registry, the executor, and the
+/// live conversation/lifecycle state between pauses.
+pub struct AgentSession<M, E> {
     model: M,
     registry: ToolRegistry,
     executor: E,
+    tools: Value,
+    transcript: Vec<ChatMessage>,
+    audit: Vec<DispatchRecord>,
+    state: TaskState,
+    turns: u32,
+    /// Unprocessed tool calls from the current assistant turn. When the session is
+    /// `AwaitingApproval`, the front of this queue is the call awaiting a decision.
+    pending: VecDeque<WireToolCall>,
 }
 
-impl<M: Model, E: ToolExecutor> Agent<M, E> {
+impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
     pub fn new(model: M, registry: ToolRegistry, executor: E) -> Self {
+        let tools = registry.schema();
         Self {
             model,
             registry,
             executor,
+            tools,
+            transcript: Vec::new(),
+            audit: Vec::new(),
+            state: TaskState::Planning,
+            turns: 0,
+            pending: VecDeque::new(),
         }
     }
 
-    pub async fn run(mut self, task: &str) -> Result<AgentOutcome> {
-        let tools = self.registry.schema();
-        let mut transcript = vec![
+    pub fn state(&self) -> TaskState {
+        self.state
+    }
+
+    pub fn audit(&self) -> &[DispatchRecord] {
+        &self.audit
+    }
+
+    /// Begin the task and run until the first pause or terminal state.
+    pub async fn start(&mut self, task: &str) -> Result<AgentOutcome> {
+        if self.state != TaskState::Planning {
+            bail!("session has already started");
+        }
+        self.transcript = vec![
             ChatMessage::new("system", SYSTEM_PROMPT),
             ChatMessage::new("user", task),
         ];
-        let mut audit = Vec::new();
+        self.state = transition(self.state, TaskEvent::Start).map_err(anyhow::Error::msg)?;
+        self.drive().await
+    }
 
-        // Planning -> Running is the explicit start of execution.
-        let mut state =
-            transition(TaskState::Planning, TaskEvent::Start).map_err(anyhow::Error::msg)?;
+    /// Authorize and execute the pending approval-gated call, then continue.
+    pub async fn approve(&mut self) -> Result<AgentOutcome> {
+        if self.state != TaskState::AwaitingApproval {
+            bail!("no tool call is awaiting approval");
+        }
+        let call = self
+            .pending
+            .pop_front()
+            .ok_or_else(|| anyhow::anyhow!("approval state has no pending call"))?;
 
-        let mut turns = 0;
-        while turns < MAX_TURNS {
-            turns += 1;
-            let turn = self.model.complete(&transcript, &tools).await?;
+        // The human grant is the authorization, so execute directly rather than
+        // re-running the gate (which would deny/re-prompt). Re-resolve the spec and
+        // arguments so a malformed call still fails safely instead of panicking.
+        let result = self.execute_authorized(&call);
+        self.record_and_answer(&call, result);
+        self.state =
+            transition(self.state, TaskEvent::ApprovalGranted).map_err(anyhow::Error::msg)?;
+        self.drive().await
+    }
+
+    /// Reject the pending approval-gated call, feed the rejection back, then continue.
+    pub async fn deny(&mut self, reason: &str) -> Result<AgentOutcome> {
+        if self.state != TaskState::AwaitingApproval {
+            bail!("no tool call is awaiting approval");
+        }
+        let call = self
+            .pending
+            .pop_front()
+            .ok_or_else(|| anyhow::anyhow!("approval state has no pending call"))?;
+        let (tool, action) = self.tool_action(&call);
+        self.audit.push(DispatchRecord {
+            tool,
+            action,
+            decision: "denied_by_approver".into(),
+            detail: reason.to_owned(),
+        });
+        self.transcript.push(ChatMessage::tool_result(
+            &call.id,
+            json!({ "ok": false, "denied": reason }).to_string(),
+        ));
+        self.state =
+            transition(self.state, TaskEvent::ApprovalDenied).map_err(anyhow::Error::msg)?;
+        self.drive().await
+    }
+
+    /// Core loop: drain pending tool calls, then fetch model turns, until the session
+    /// pauses for approval, the model finalizes, or the turn budget is exhausted.
+    async fn drive(&mut self) -> Result<AgentOutcome> {
+        loop {
+            while let Some(call) = self.pending.front().cloned() {
+                let dispatch =
+                    dispatch_tool_call(&call.function, &self.registry, &self.executor, None);
+                if let Dispatch::NeedsApproval { card } = dispatch {
+                    let (tool, action) = self.tool_action(&call);
+                    self.audit.push(DispatchRecord {
+                        tool,
+                        action,
+                        decision: "needs_approval".into(),
+                        detail: card.reasons.join("; "),
+                    });
+                    self.state = transition(self.state, TaskEvent::RequestApproval)
+                        .map_err(anyhow::Error::msg)?;
+                    // Leave the call at the front for approve/deny to resolve.
+                    return Ok(self.awaiting(card));
+                }
+                self.pending.pop_front();
+                self.record_dispatch(&call, dispatch);
+            }
+
+            if self.turns >= MAX_TURNS {
+                return Ok(self.failed(format!("agent exceeded {MAX_TURNS} turns")));
+            }
+            self.turns += 1;
+            let turn = self.model.complete(&self.transcript, &self.tools).await?;
 
             if turn.tool_calls.is_empty() {
                 let response = turn.content.unwrap_or_default();
-                state = transition(state, TaskEvent::Verify).map_err(anyhow::Error::msg)?;
-                return Ok(AgentOutcome::Responded {
-                    response,
-                    state,
-                    audit,
-                });
+                self.state =
+                    transition(self.state, TaskEvent::Verify).map_err(anyhow::Error::msg)?;
+                return Ok(self.responded(response));
             }
 
-            transcript.push(ChatMessage::assistant_tool_calls(turn.tool_calls.clone()));
-            let explanation = turn.content.clone();
+            self.transcript
+                .push(ChatMessage::assistant_tool_calls(turn.tool_calls.clone()));
+            self.pending = turn.tool_calls.into();
+        }
+    }
 
-            for call in &turn.tool_calls {
-                let dispatch = dispatch_tool_call(
-                    &call.function,
-                    &self.registry,
-                    &self.executor,
-                    explanation.clone(),
-                );
-                let spec = self.registry.get(&call.function.name);
-                let (tool, action) = spec
-                    .map(|s| (s.tool.clone(), s.action.clone()))
-                    .unwrap_or_else(|| (call.function.name.clone(), String::new()));
-
-                match dispatch {
-                    Dispatch::Executed { result } => {
-                        audit.push(DispatchRecord {
-                            tool,
-                            action,
-                            decision: "executed".into(),
-                            detail: String::new(),
-                        });
-                        transcript.push(ChatMessage::tool_result(
-                            &call.id,
-                            json!({ "ok": true, "result": result }).to_string(),
-                        ));
-                    }
-                    Dispatch::Denied { reason } => {
-                        audit.push(DispatchRecord {
-                            tool,
-                            action,
-                            decision: "denied".into(),
-                            detail: reason.clone(),
-                        });
-                        transcript.push(ChatMessage::tool_result(
-                            &call.id,
-                            json!({ "ok": false, "denied": reason }).to_string(),
-                        ));
-                    }
-                    Dispatch::Failed { error } => {
-                        audit.push(DispatchRecord {
-                            tool,
-                            action,
-                            decision: "failed".into(),
-                            detail: error.clone(),
-                        });
-                        transcript.push(ChatMessage::tool_result(
-                            &call.id,
-                            json!({ "ok": false, "error": error }).to_string(),
-                        ));
-                    }
-                    Dispatch::NeedsApproval { card } => {
-                        audit.push(DispatchRecord {
-                            tool,
-                            action,
-                            decision: "needs_approval".into(),
-                            detail: card.reasons.join("; "),
-                        });
-                        state = transition(state, TaskEvent::RequestApproval)
-                            .map_err(anyhow::Error::msg)?;
-                        return Ok(AgentOutcome::AwaitingApproval { card, state, audit });
-                    }
+    fn execute_authorized(&self, call: &WireToolCall) -> Dispatch {
+        let Some(spec) = self.registry.get(&call.function.name) else {
+            return Dispatch::Denied {
+                reason: format!("unknown tool {:?}", call.function.name),
+            };
+        };
+        let parameters = if call.function.arguments.trim().is_empty() {
+            Value::Object(serde_json::Map::new())
+        } else {
+            match serde_json::from_str::<Value>(&call.function.arguments) {
+                Ok(value) => value,
+                Err(error) => {
+                    return Dispatch::Denied {
+                        reason: format!("arguments are not valid JSON: {error}"),
+                    };
                 }
             }
+        };
+        match self.executor.execute(&spec.tool, &spec.action, &parameters) {
+            Ok(result) => Dispatch::Executed { result },
+            Err(error) => Dispatch::Failed { error },
         }
+    }
 
-        Ok(AgentOutcome::Failed {
-            reason: format!("agent exceeded {MAX_TURNS} turns"),
-            state,
-            audit,
-        })
+    /// Record the audit entry and tool-result message for a resolved approval.
+    fn record_and_answer(&mut self, call: &WireToolCall, dispatch: Dispatch) {
+        let (tool, action) = self.tool_action(call);
+        let (decision, detail, payload) = match dispatch {
+            Dispatch::Executed { result } => (
+                "executed_after_approval",
+                String::new(),
+                json!({ "ok": true, "result": result }),
+            ),
+            Dispatch::Denied { reason } => (
+                "denied",
+                reason.clone(),
+                json!({ "ok": false, "denied": reason }),
+            ),
+            Dispatch::Failed { error } => (
+                "failed",
+                error.clone(),
+                json!({ "ok": false, "error": error }),
+            ),
+            Dispatch::NeedsApproval { .. } => (
+                "failed",
+                "re-approval unexpected".to_owned(),
+                json!({ "ok": false, "error": "re-approval unexpected" }),
+            ),
+        };
+        self.audit.push(DispatchRecord {
+            tool,
+            action,
+            decision: decision.into(),
+            detail,
+        });
+        self.transcript
+            .push(ChatMessage::tool_result(&call.id, payload.to_string()));
+    }
+
+    /// Record the audit entry and tool-result message for a gate-resolved call.
+    fn record_dispatch(&mut self, call: &WireToolCall, dispatch: Dispatch) {
+        let (tool, action) = self.tool_action(call);
+        let (decision, detail, payload) = match dispatch {
+            Dispatch::Executed { result } => (
+                "executed",
+                String::new(),
+                json!({ "ok": true, "result": result }),
+            ),
+            Dispatch::Denied { reason } => (
+                "denied",
+                reason.clone(),
+                json!({ "ok": false, "denied": reason }),
+            ),
+            Dispatch::Failed { error } => (
+                "failed",
+                error.clone(),
+                json!({ "ok": false, "error": error }),
+            ),
+            Dispatch::NeedsApproval { .. } => unreachable!("approval is handled before recording"),
+        };
+        self.audit.push(DispatchRecord {
+            tool,
+            action,
+            decision: decision.into(),
+            detail,
+        });
+        self.transcript
+            .push(ChatMessage::tool_result(&call.id, payload.to_string()));
+    }
+
+    fn tool_action(&self, call: &WireToolCall) -> (String, String) {
+        self.registry
+            .get(&call.function.name)
+            .map(|spec| (spec.tool.clone(), spec.action.clone()))
+            .unwrap_or_else(|| (call.function.name.clone(), String::new()))
+    }
+
+    fn responded(&self, response: String) -> AgentOutcome {
+        AgentOutcome::Responded {
+            response,
+            state: self.state,
+            audit: self.audit.clone(),
+        }
+    }
+
+    fn awaiting(&self, card: ApprovalCard) -> AgentOutcome {
+        AgentOutcome::AwaitingApproval {
+            card,
+            state: self.state,
+            audit: self.audit.clone(),
+        }
+    }
+
+    fn failed(&self, reason: String) -> AgentOutcome {
+        AgentOutcome::Failed {
+            reason,
+            state: self.state,
+            audit: self.audit.clone(),
+        }
     }
 }

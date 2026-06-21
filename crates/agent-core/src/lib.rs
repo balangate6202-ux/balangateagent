@@ -383,6 +383,8 @@ pub enum TaskEvent {
     Complete,
     Cancel,
     ApprovalTimedOut,
+    ApprovalGranted,
+    ApprovalDenied,
     VerificationFailed { repairs_used: u8, max_repairs: u8 },
 }
 
@@ -408,6 +410,11 @@ pub fn transition(state: TaskState, event: TaskEvent) -> Result<TaskState, TaskT
             TaskEvent::Cancel,
         ) => Ok(TaskState::Cancelled),
         (TaskState::AwaitingApproval, TaskEvent::ApprovalTimedOut) => Ok(TaskState::Suspended),
+        // A human grant or rejection of a single action returns the task to Running:
+        // a grant authorizes that action, a rejection lets the agent adapt around it.
+        (TaskState::AwaitingApproval, TaskEvent::ApprovalGranted | TaskEvent::ApprovalDenied) => {
+            Ok(TaskState::Running)
+        }
         (
             TaskState::Verifying,
             TaskEvent::VerificationFailed {

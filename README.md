@@ -30,6 +30,8 @@ crates/
 | Content-level egress secret scanning (outbound payloads) | ✅ |
 | Secret-store indirection (`SecretString`, redacted; DPAPI backend pending) | ✅ |
 | Git change-set (base revision, diff, discard, compare) | ✅ |
+| Web search tool (Tavily + fallback, egress-scanned, citations) | ✅ |
+| Shell tool (approval-gated, risk-ranked, deadline + cwd confinement) | ✅ |
 | n8n workflow client (contract-validated, transport-abstracted) | ✅ |
 | IPC protocol + length-delimited JSON codec | ✅ |
 | IPC transport binding (localhost socket + generic streams) | ✅ |
@@ -79,7 +81,11 @@ cargo run -p agent-runtime --example live_smoke   # needs a local model on :1234
   `agent-runtime::ipc` plus the `ipc_server::serve` loop is its complete interface.
 - **Token streaming**: `ServerEvent::Token` is defined but not emitted — the model
   gateway returns whole turns. A streaming gateway slots into the existing serve loop.
-- **Composite executor**: an agent that uses both filesystem and n8n tools at once
-  needs an executor that routes by tool name to `WorkspaceExecutor` / `N8nExecutor`.
+- **Composite executor**: an agent that uses filesystem, n8n, web-search, and shell
+  tools at once needs an executor that routes by tool name to the per-tool executors.
 - **named-pipe transport**: `serve` is stream-generic; a Windows named-pipe binding can
   be added alongside `serve_tcp_once` as a hardening option.
+- **DPAPI secret backend**: `SecretStore` is implemented for env/in-memory; the Windows
+  DPAPI/Credential Manager backend is the production store.
+- **OS-level shell isolation**: the shell tool enforces a deadline and kill-on-timeout;
+  process-group/job-object resource limits are a later hardening milestone.

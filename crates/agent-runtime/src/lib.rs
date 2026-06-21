@@ -13,6 +13,7 @@ pub mod model;
 pub mod n8n_executor;
 pub mod routing;
 pub mod search;
+pub mod shell;
 
 pub use agent::{AgentOutcome, AgentSession, DispatchRecord};
 pub use dispatch::{Dispatch, ToolExecutor, ToolRegistry, ToolSpec, dispatch_tool_call};
@@ -30,3 +31,4 @@ pub use search::{
     SearchExecutor, SearchProvider, SearchResult, TavilyProvider, WebSearch, format_citations,
 };
 pub use secret_store::{EnvSecretStore, MapSecretStore, SecretRef, SecretStore, SecretString};
+pub use shell::{ShellExecutor, rank_command};

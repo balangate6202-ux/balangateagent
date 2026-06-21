@@ -1,0 +1,13 @@
+//! Agent runtime: the model gateway and the policy-gated tool-calling loop that
+//! connects a model to the `agent-core` security policy. The agent can never reach
+//! a tool executor for a call the policy gate denies.
+
+pub mod agent;
+pub mod dispatch;
+pub mod executor;
+pub mod model;
+
+pub use agent::{Agent, AgentOutcome, DispatchRecord};
+pub use dispatch::{Dispatch, ToolExecutor, ToolRegistry, ToolSpec, dispatch_tool_call};
+pub use executor::WorkspaceExecutor;
+pub use model::{AssistantTurn, ChatMessage, LlamaProvider, Model, ScriptedModel, WireToolCall};

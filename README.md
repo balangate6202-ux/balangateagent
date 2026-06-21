@@ -12,9 +12,28 @@ core with a thin UI on top.
 crates/
 ├─ agent-core      security policy core: classification lattice + lineage, path
 │                  policy, risk-based tool policy, model routing, task state machine
-├─ agent-runtime   model gateway + policy-gated tool loop + executors + routing + IPC
-└─ n8n-client      workflow trigger/status client with versioned local contracts
+├─ secret-store    SecretRef / SecretString indirection (redacted; DPAPI backend TBD)
+├─ n8n-client      workflow trigger/status client with versioned local contracts
+├─ agent-runtime   the runtime kernel + capability packs (feature-gated, below)
+├─ agent-host      headless host: config → tools → IPC socket
+└─ agent-ui        Tauri desktop shell (excluded from the workspace; build on demand)
 ```
+
+### Capability packs (one core base + packs, compiled on demand)
+
+`agent-runtime` is organised as the architecture prescribes — a core kernel always
+compiled, plus capability packs enabled by cargo features:
+
+| Layer | Cargo feature | Modules |
+| --- | --- | --- |
+| Core base | always | model gateway, dispatch/policy gate, agent session, composite executor, prompt fragments, skills, MCP, egress guard, routing, IPC, config |
+| Code Pack | `code-pack` (default) | `executor` (read + TOCTOU-safe `apply_patch`), `shell`, `git_changeset` |
+| Desktop & Office Pack | `desktop-office-pack` | `search` (web), `n8n_executor` |
+| Autonomy Pack | `autonomy-pack` | reserved (checkpoint persistence, decomposition) |
+| Collaboration Pack | `collaboration-pack` | reserved (multi-agent delegation) |
+
+`cargo build -p agent-runtime --no-default-features` compiles the base alone; the
+`desktop-office-pack` pulls in `n8n-client` only when enabled.
 
 ## Status
 
@@ -74,8 +93,9 @@ write executor implements; `V1_RELEASE_CHECKLIST.md` tracks the security core.
 ## Build and test
 
 ```sh
-cargo test            # all crates
-cargo fmt --check     # formatting gate
+cargo test                          # base + Code Pack (default features)
+cargo test -p agent-runtime --all-features   # also Desktop & Office Pack
+cargo fmt --check                   # formatting gate
 cargo run -p agent-runtime --example live_smoke   # needs a local model on :1234
 ```
 

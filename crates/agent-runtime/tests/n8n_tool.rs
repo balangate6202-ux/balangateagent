@@ -1,6 +1,7 @@
 //! n8n as a policy-gated, async tool: the model calling `run_workflow` is an external
 //! side effect, so it requires approval; on approval the N8nExecutor triggers the
 //! workflow through the client (which validates params against the local contract).
+#![cfg(feature = "desktop-office-pack")]
 
 use std::future::Future;
 

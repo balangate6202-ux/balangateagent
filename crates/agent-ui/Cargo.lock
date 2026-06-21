@@ -24,7 +24,6 @@ version = "0.1.0"
 dependencies = [
  "agent-core",
  "anyhow",
- "n8n-client",
  "regex",
  "reqwest 0.12.28",
  "secret-store",
@@ -1884,18 +1883,6 @@ dependencies = [
  "serde",
  "thiserror 2.0.18",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "n8n-client"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "reqwest 0.12.28",
- "secret-store",
- "serde",
- "serde_json",
- "thiserror 2.0.18",
 ]
 
 [[package]]

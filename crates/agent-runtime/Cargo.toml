@@ -3,9 +3,17 @@ name = "agent-runtime"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+# One core base plus capability packs, compiled on demand.
+default = ["code-pack"]
+code-pack = []
+desktop-office-pack = ["dep:n8n-client"]
+autonomy-pack = []
+collaboration-pack = []
+
 [dependencies]
 agent-core = { path = "../agent-core" }
-n8n-client = { path = "../n8n-client" }
+n8n-client = { path = "../n8n-client", optional = true }
 secret-store = { path = "../secret-store" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

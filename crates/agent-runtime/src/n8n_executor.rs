@@ -10,6 +10,7 @@ use n8n_client::{N8nClient, N8nTransport};
 use serde_json::{Value, json};
 
 use crate::dispatch::ToolExecutor;
+use crate::egress_guard::{EgressDecision, screen};
 
 pub struct N8nExecutor<T> {
     client: N8nClient<T>,
@@ -45,6 +46,15 @@ impl<T: N8nTransport + Send + Sync> ToolExecutor for N8nExecutor<T> {
         async move {
             if !known {
                 return Err(format!("unsupported tool action {tool}.{action}"));
+            }
+            // Content-level egress scan: never send a workflow payload that carries a
+            // secret, regardless of prior approval (path rules are not the only defense).
+            if let EgressDecision::Block { findings } = screen(&params) {
+                let kinds: Vec<&str> = findings.iter().map(|f| f.kind.as_str()).collect();
+                return Err(format!(
+                    "outbound payload blocked: possible secrets [{}]",
+                    kinds.join(", ")
+                ));
             }
             let workflow_id = workflow_id.ok_or("missing string parameter \"workflow_id\"")?;
             let handle = self

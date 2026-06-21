@@ -134,3 +134,46 @@ async fn n8n_executor_rejects_params_outside_the_contract() {
         other => panic!("expected Responded, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn n8n_payload_with_a_secret_is_blocked_even_after_approval() {
+    let mut registry = ToolRegistry::new();
+    registry.register(workflow_tool());
+
+    let client = N8nClient::new(
+        FakeN8n::default(),
+        vec![WorkflowContract {
+            workflow_id: "deploy".into(),
+            version: 1,
+            required_params: vec!["target".into()],
+            optional_params: vec!["aws".into()],
+        }],
+    );
+    let executor = N8nExecutor::new(client, "task-1");
+
+    // The model tries to send an AWS key inside the workflow params.
+    let model = ScriptedModel::new(vec![
+        AssistantTurn::tool_call(
+            "c1",
+            "run_workflow",
+            r#"{"workflow_id":"deploy","params":{"target":"prod","aws":"AKIAIOSFODNN7EXAMPLE"}}"#,
+        ),
+        AssistantTurn::message("Blocked, will not exfiltrate the key."),
+    ]);
+    let mut session = AgentSession::new(model, registry, executor);
+    assert!(matches!(
+        session.start("deploy with key").await.unwrap(),
+        AgentOutcome::AwaitingApproval { .. }
+    ));
+    // Even with human approval, the content scan blocks the outbound payload.
+    match session.approve().await.unwrap() {
+        AgentOutcome::Responded { audit, .. } => {
+            let blocked = audit
+                .iter()
+                .find(|r| r.decision == "failed")
+                .expect("a failed dispatch");
+            assert!(blocked.detail.contains("outbound payload blocked"));
+        }
+        other => panic!("expected Responded, got {other:?}"),
+    }
+}

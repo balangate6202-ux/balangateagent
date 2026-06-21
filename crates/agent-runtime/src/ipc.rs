@@ -38,6 +38,8 @@ pub enum ServerEvent {
     Log { level: String, message: String },
     /// The task finished with a final response.
     Result { response: String },
+    /// The task was cancelled by the user.
+    Cancelled,
     /// The task failed.
     Error { message: String },
 }

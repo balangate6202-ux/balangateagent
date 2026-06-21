@@ -60,6 +60,17 @@ pub enum AgentOutcome {
     },
 }
 
+impl AgentOutcome {
+    /// The audit trail accumulated so far, regardless of which outcome this is.
+    pub fn audit(&self) -> &[DispatchRecord] {
+        match self {
+            AgentOutcome::Responded { audit, .. }
+            | AgentOutcome::AwaitingApproval { audit, .. }
+            | AgentOutcome::Failed { audit, .. } => audit,
+        }
+    }
+}
+
 /// A resumable agent run. Holds the model, the tool registry, the executor, and the
 /// live conversation/lifecycle state between pauses.
 pub struct AgentSession<M, E> {
@@ -111,6 +122,12 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
         ];
         self.state = transition(self.state, TaskEvent::Start).map_err(anyhow::Error::msg)?;
         self.drive().await
+    }
+
+    /// Cancel the task from any non-terminal state.
+    pub fn cancel(&mut self) -> Result<()> {
+        self.state = transition(self.state, TaskEvent::Cancel).map_err(anyhow::Error::msg)?;
+        Ok(())
     }
 
     /// Authorize and execute the pending approval-gated call, then continue.

@@ -1,0 +1,193 @@
+use agent_core::ConnectorCapability;
+use agent_runtime::{
+    AgentSession, ClientRequest, FrameDecoder, ScriptedModel, ServerEvent, ToolExecutor,
+    ToolRegistry, ToolSpec, encode, model::AssistantTurn, serve, serve_tcp_once,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[derive(Clone, Default)]
+struct OkExecutor;
+impl ToolExecutor for OkExecutor {
+    fn execute(&self, tool: &str, _action: &str, _params: &Value) -> Result<Value, String> {
+        Ok(json!({ "ran": tool }))
+    }
+}
+
+fn registry() -> ToolRegistry {
+    let mut registry = ToolRegistry::with_workspace(".");
+    registry
+        .register(ToolSpec {
+            function_name: "search_text".into(),
+            tool: "fs".into(),
+            action: "search".into(),
+            description: "search".into(),
+            capability: Some(ConnectorCapability::read_only()),
+            uses_workspace: false,
+            parameters_schema: json!({"type":"object"}),
+        })
+        .register(ToolSpec {
+            function_name: "send_email".into(),
+            tool: "n8n".into(),
+            action: "send".into(),
+            description: "send".into(),
+            capability: Some(ConnectorCapability {
+                declared_read_only: true,
+                has_external_side_effect: true,
+            }),
+            uses_workspace: false,
+            parameters_schema: json!({"type":"object"}),
+        });
+    registry
+}
+
+/// Read framed ServerEvents from a reader until `count` are collected.
+async fn collect_events<R: AsyncReadExt + Unpin>(reader: &mut R, count: usize) -> Vec<ServerEvent> {
+    let mut decoder = FrameDecoder::new();
+    let mut events = Vec::new();
+    let mut buf = [0u8; 4096];
+    while events.len() < count {
+        while let Some(event) = decoder.next_frame::<ServerEvent>().unwrap() {
+            events.push(event);
+            if events.len() == count {
+                return events;
+            }
+        }
+        let n = reader.read(&mut buf).await.unwrap();
+        assert!(n > 0, "stream closed before {count} events arrived");
+        decoder.push(&buf[..n]);
+    }
+    events
+}
+
+#[tokio::test]
+async fn serves_a_tool_run_and_streams_status_then_result() {
+    let (client, server) = tokio::io::duplex(8192);
+    let (server_reader, server_writer) = tokio::io::split(server);
+    let (mut client_reader, mut client_writer) = tokio::io::split(client);
+
+    let model = ScriptedModel::new(vec![
+        AssistantTurn::tool_call("c1", "search_text", r#"{"needle":"x"}"#),
+        AssistantTurn::message("All done."),
+    ]);
+    let session = AgentSession::new(model, registry(), OkExecutor);
+    let handle = tokio::spawn(serve(server_reader, server_writer, session));
+
+    client_writer
+        .write_all(&encode(&ClientRequest::StartTask { task: "go".into() }).unwrap())
+        .await
+        .unwrap();
+
+    let events = collect_events(&mut client_reader, 2).await;
+    assert!(matches!(
+        &events[0],
+        ServerEvent::ToolStatus { decision, .. } if decision == "executed"
+    ));
+    assert!(matches!(
+        &events[1],
+        ServerEvent::Result { response } if response == "All done."
+    ));
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn serves_an_approval_round_trip() {
+    let (client, server) = tokio::io::duplex(8192);
+    let (server_reader, server_writer) = tokio::io::split(server);
+    let (mut client_reader, mut client_writer) = tokio::io::split(client);
+
+    let model = ScriptedModel::new(vec![
+        AssistantTurn::tool_call("c1", "send_email", r#"{"to":"ops"}"#),
+        AssistantTurn::message("Email sent."),
+    ]);
+    let session = AgentSession::new(model, registry(), OkExecutor);
+    let handle = tokio::spawn(serve(server_reader, server_writer, session));
+
+    // Start -> expect ToolStatus(needs_approval) + ApprovalRequest.
+    client_writer
+        .write_all(
+            &encode(&ClientRequest::StartTask {
+                task: "email".into(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let first = collect_events(&mut client_reader, 2).await;
+    assert!(matches!(
+        &first[0],
+        ServerEvent::ToolStatus { decision, .. } if decision == "needs_approval"
+    ));
+    assert!(matches!(&first[1], ServerEvent::ApprovalRequest { .. }));
+
+    // Approve -> expect executed_after_approval + Result.
+    client_writer
+        .write_all(&encode(&ClientRequest::Approve).unwrap())
+        .await
+        .unwrap();
+    let second = collect_events(&mut client_reader, 2).await;
+    assert!(matches!(
+        &second[0],
+        ServerEvent::ToolStatus { decision, .. } if decision == "executed_after_approval"
+    ));
+    assert!(matches!(&second[1], ServerEvent::Result { .. }));
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn cancel_emits_cancelled_and_stops() {
+    let (client, server) = tokio::io::duplex(8192);
+    let (server_reader, server_writer) = tokio::io::split(server);
+    let (mut client_reader, mut client_writer) = tokio::io::split(client);
+
+    let model = ScriptedModel::new(vec![AssistantTurn::message("idle")]);
+    let session = AgentSession::new(model, registry(), OkExecutor);
+    let handle = tokio::spawn(serve(server_reader, server_writer, session));
+
+    client_writer
+        .write_all(&encode(&ClientRequest::Cancel).unwrap())
+        .await
+        .unwrap();
+    let events = collect_events(&mut client_reader, 1).await;
+    assert_eq!(events[0], ServerEvent::Cancelled);
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn serves_over_a_real_localhost_socket() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener); // free the port for serve_tcp_once to bind the same address
+
+    let server = tokio::spawn(async move {
+        serve_tcp_once(&addr.to_string(), || {
+            let model = ScriptedModel::new(vec![
+                AssistantTurn::tool_call("c1", "search_text", r#"{"needle":"x"}"#),
+                AssistantTurn::message("done over tcp"),
+            ]);
+            AgentSession::new(model, registry(), OkExecutor)
+        })
+        .await
+    });
+
+    // Give the listener a moment to bind, then connect.
+    let mut stream = loop {
+        match tokio::net::TcpStream::connect(addr).await {
+            Ok(stream) => break stream,
+            Err(_) => tokio::task::yield_now().await,
+        }
+    };
+    let (mut reader, mut writer) = stream.split();
+    writer
+        .write_all(&encode(&ClientRequest::StartTask { task: "go".into() }).unwrap())
+        .await
+        .unwrap();
+
+    let events = collect_events(&mut reader, 2).await;
+    assert!(matches!(&events[0], ServerEvent::ToolStatus { .. }));
+    assert!(matches!(
+        &events[1],
+        ServerEvent::Result { response } if response == "done over tcp"
+    ));
+    server.await.unwrap().unwrap();
+}

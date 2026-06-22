@@ -100,7 +100,11 @@ async fn emit_outcome(app: &AppHandle, state: &AppState, outcome: &AgentOutcome)
     *emitted = audit.len();
 
     let event = match outcome {
-        AgentOutcome::Responded { response, .. } => json!({"type":"result","response":response}),
+        AgentOutcome::Responded { response, .. } => json!({
+            "type": "result",
+            "response": response,
+            "evidence": outcome.completion_evidence().executed_actions,
+        }),
         AgentOutcome::AwaitingApproval { card, .. } => {
             json!({"type":"approval_request","card": card_to_value(card)})
         }

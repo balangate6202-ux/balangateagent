@@ -90,7 +90,7 @@ async fn serves_a_tool_run_and_streams_status_then_result() {
     ));
     assert!(matches!(
         &events[1],
-        ServerEvent::Result { response } if response == "All done."
+        ServerEvent::Result { response, .. } if response == "All done."
     ));
     handle.await.unwrap().unwrap();
 }
@@ -192,7 +192,7 @@ async fn serves_over_a_real_localhost_socket() {
     assert!(matches!(&events[0], ServerEvent::ToolStatus { .. }));
     assert!(matches!(
         &events[1],
-        ServerEvent::Result { response } if response == "done over tcp"
+        ServerEvent::Result { response, .. } if response == "done over tcp"
     ));
     server.await.unwrap().unwrap();
 }

@@ -77,12 +77,16 @@ function handleEvent(ev) {
       setApproval(ev.card);
       status.textContent = "Awaiting approval";
       break;
-    case "result":
-      addEntry("result", "result", ev.response);
+    case "result": {
+      const evidence = (ev.evidence && ev.evidence.length)
+        ? `  ·  evidence: ${ev.evidence.join(", ")}`
+        : "  ·  evidence: none (read-only)";
+      addEntry("result", "result", `${ev.response}${evidence}`);
       setApproval(null);
       status.textContent = "Kernel ready · model gated";
       runBtn.disabled = false;
       break;
+    }
     case "error":
       addEntry("error", "error", ev.message);
       setApproval(null);

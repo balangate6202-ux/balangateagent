@@ -118,6 +118,7 @@ where
                 writer,
                 &ServerEvent::Result {
                     response: response.clone(),
+                    evidence: outcome.completion_evidence().executed_actions,
                 },
             )
             .await?;

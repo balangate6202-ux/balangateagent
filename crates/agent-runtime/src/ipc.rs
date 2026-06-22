@@ -36,8 +36,14 @@ pub enum ServerEvent {
     ApprovalRequest { card: Value },
     /// A human-readable log line.
     Log { level: String, message: String },
-    /// The task finished with a final response.
-    Result { response: String },
+    /// The task finished with a final response, carrying the objective completion
+    /// evidence (the actions that actually executed) so the result is not the model's
+    /// word alone.
+    Result {
+        response: String,
+        #[serde(default)]
+        evidence: Vec<String>,
+    },
     /// The task was cancelled by the user.
     Cancelled,
     /// The task failed.
@@ -143,6 +149,7 @@ mod tests {
         bytes.extend(
             encode(&ServerEvent::Result {
                 response: "done".into(),
+                evidence: vec![],
             })
             .unwrap(),
         );
@@ -155,7 +162,8 @@ mod tests {
         assert_eq!(
             decoder.next_frame::<ServerEvent>().unwrap(),
             Some(ServerEvent::Result {
-                response: "done".into()
+                response: "done".into(),
+                evidence: vec![],
             })
         );
         assert!(decoder.next_frame::<ServerEvent>().unwrap().is_none());

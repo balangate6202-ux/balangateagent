@@ -53,6 +53,15 @@ pub enum AgentOutcome {
     },
 }
 
+/// Objective evidence for a completion, derived from the audit — not the model's word.
+/// `executed_actions` are the tool calls that actually ran; `effectful` is true when an
+/// approval-gated (state-changing) action was authorized and executed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CompletionEvidence {
+    pub executed_actions: Vec<String>,
+    pub effectful: bool,
+}
+
 impl AgentOutcome {
     /// The audit trail accumulated so far, regardless of which outcome this is.
     pub fn audit(&self) -> &[DispatchRecord] {
@@ -60,6 +69,28 @@ impl AgentOutcome {
             AgentOutcome::Responded { audit, .. }
             | AgentOutcome::AwaitingApproval { audit, .. }
             | AgentOutcome::Failed { audit, .. } => audit,
+        }
+    }
+
+    /// Summarize what objectively executed, so a completion is backed by the kernel's
+    /// own records rather than the model's claim. Read-only tasks legitimately have no
+    /// effectful action; a state change appears as an `executed_after_approval` entry.
+    pub fn completion_evidence(&self) -> CompletionEvidence {
+        let mut executed_actions = Vec::new();
+        let mut effectful = false;
+        for record in self.audit() {
+            match record.decision.as_str() {
+                "executed" => executed_actions.push(format!("{}.{}", record.tool, record.action)),
+                "executed_after_approval" => {
+                    executed_actions.push(format!("{}.{}", record.tool, record.action));
+                    effectful = true;
+                }
+                _ => {}
+            }
+        }
+        CompletionEvidence {
+            executed_actions,
+            effectful,
         }
     }
 }

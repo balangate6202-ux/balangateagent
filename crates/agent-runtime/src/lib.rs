@@ -44,6 +44,10 @@ pub mod n8n_executor;
 #[cfg(feature = "desktop-office-pack")]
 pub mod search;
 
+// --- Collaboration Pack ---
+#[cfg(feature = "collaboration-pack")]
+pub mod delegation;
+
 // --- Core base re-exports ---
 pub use agent::{AgentOutcome, AgentSession, CompletionEvidence, DispatchRecord};
 pub use checkpoint::Checkpoint;
@@ -77,4 +81,11 @@ pub use n8n_executor::N8nExecutor;
 #[cfg(feature = "desktop-office-pack")]
 pub use search::{
     SearchExecutor, SearchProvider, SearchResult, TavilyProvider, WebSearch, format_citations,
+};
+
+// --- Collaboration Pack re-exports ---
+#[cfg(feature = "collaboration-pack")]
+pub use delegation::{
+    ApprovalOutcome, Budget, DelegationError, DelegationGrant, DelegationKernel, GrantRequest,
+    GrantStatus,
 };

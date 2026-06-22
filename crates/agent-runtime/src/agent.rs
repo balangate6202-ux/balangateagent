@@ -321,14 +321,7 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
                 json!({ "ok": false, "error": "re-approval unexpected" }),
             ),
         };
-        self.audit.push(DispatchRecord {
-            tool,
-            action,
-            decision: decision.into(),
-            detail,
-        });
-        self.transcript
-            .push(ChatMessage::tool_result(&call.id, payload.to_string()));
+        self.append_result(&call.id, tool, action, decision, detail, payload);
     }
 
     /// Record the audit entry and tool-result message for a gate-resolved call.
@@ -352,14 +345,41 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
             ),
             Dispatch::NeedsApproval { .. } => unreachable!("approval is handled before recording"),
         };
+        self.append_result(&call.id, tool, action, decision, detail, payload);
+    }
+
+    /// Push the audit record and the tool-result message, scanning the result for
+    /// inbound prompt injection (recorded as a flag) and framing it as untrusted data
+    /// before it re-enters the model context.
+    fn append_result(
+        &mut self,
+        call_id: &str,
+        tool: String,
+        action: String,
+        decision: &str,
+        detail: String,
+        payload: Value,
+    ) {
+        let payload_str = payload.to_string();
         self.audit.push(DispatchRecord {
-            tool,
-            action,
+            tool: tool.clone(),
+            action: action.clone(),
             decision: decision.into(),
             detail,
         });
+        let findings = crate::injection_guard::scan_injection(&payload_str);
+        if !findings.is_empty() {
+            let kinds: Vec<&str> = findings.iter().map(|f| f.kind.as_str()).collect();
+            self.audit.push(DispatchRecord {
+                tool,
+                action,
+                decision: "injection_flagged".into(),
+                detail: kinds.join(", "),
+            });
+        }
+        let framed = crate::injection_guard::frame_untrusted(&payload_str);
         self.transcript
-            .push(ChatMessage::tool_result(&call.id, payload.to_string()));
+            .push(ChatMessage::tool_result(call_id, framed));
     }
 
     fn tool_action(&self, call: &WireToolCall) -> (String, String) {

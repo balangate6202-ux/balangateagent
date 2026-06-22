@@ -1,0 +1,363 @@
+//! Task decomposition for long-running work (Autonomy Pack). The model is the planner;
+//! this module is the kernel-side plan it produces — a validated DAG of steps that the
+//! runtime advances with checkpoints between steps and tiered failure retry (a per-step
+//! attempt cap, the "修复次数上限"). The plan is serializable so it persists alongside the
+//! session checkpoint; wiring each step to a real sub-task run is a further integration.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepStatus {
+    Pending,
+    Running,
+    Done,
+    Failed,
+    Skipped,
+}
+
+/// Objective evidence that a step actually executed work — the actions the kernel saw
+/// run, mirroring the session's completion evidence. A step cannot be marked Done
+/// without it, so completion is never "on the model's word".
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepEvidence {
+    pub executed_actions: Vec<String>,
+    pub effectful: bool,
+}
+
+impl From<&crate::agent::CompletionEvidence> for StepEvidence {
+    fn from(evidence: &crate::agent::CompletionEvidence) -> Self {
+        Self {
+            executed_actions: evidence.executed_actions.clone(),
+            effectful: evidence.effectful,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanStep {
+    pub id: String,
+    pub description: String,
+    pub status: StepStatus,
+    pub attempts: u32,
+    pub max_attempts: u32,
+    pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub evidence: Option<StepEvidence>,
+}
+
+impl PlanStep {
+    pub fn new(
+        id: impl Into<String>,
+        description: impl Into<String>,
+        max_attempts: u32,
+        depends_on: Vec<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            description: description.into(),
+            status: StepStatus::Pending,
+            attempts: 0,
+            max_attempts: max_attempts.max(1),
+            depends_on,
+            evidence: None,
+        }
+    }
+}
+
+/// The result of failing a step: either it will be retried, or its attempt budget is
+/// exhausted and the step is now Failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepProgress {
+    Retrying { attempt: u32, max: u32 },
+    Exhausted,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum DecompositionError {
+    #[error("plan has no steps")]
+    Empty,
+    #[error("duplicate step id {0:?}")]
+    DuplicateStep(String),
+    #[error("step {step:?} depends on unknown step {dependency:?}")]
+    UnknownDependency { step: String, dependency: String },
+    #[error("plan has a dependency cycle")]
+    DependencyCycle,
+    #[error("no step with id {0:?}")]
+    UnknownStep(String),
+    #[error("step {0:?} cannot be completed without execution evidence")]
+    UnverifiedCompletion(String),
+}
+
+/// A validated, ordered plan of steps decomposed from one task.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskPlan {
+    pub task: String,
+    pub steps: Vec<PlanStep>,
+}
+
+impl TaskPlan {
+    /// Build and validate a plan: non-empty, unique ids, dependencies that exist, and an
+    /// acyclic dependency graph.
+    pub fn new(task: impl Into<String>, steps: Vec<PlanStep>) -> Result<Self, DecompositionError> {
+        if steps.is_empty() {
+            return Err(DecompositionError::Empty);
+        }
+        let mut ids = std::collections::HashSet::new();
+        for step in &steps {
+            if !ids.insert(step.id.clone()) {
+                return Err(DecompositionError::DuplicateStep(step.id.clone()));
+            }
+        }
+        for step in &steps {
+            for dependency in &step.depends_on {
+                if !ids.contains(dependency) {
+                    return Err(DecompositionError::UnknownDependency {
+                        step: step.id.clone(),
+                        dependency: dependency.clone(),
+                    });
+                }
+            }
+        }
+        if has_cycle(&steps) {
+            return Err(DecompositionError::DependencyCycle);
+        }
+        Ok(Self {
+            task: task.into(),
+            steps,
+        })
+    }
+
+    fn step(&self, id: &str) -> Option<&PlanStep> {
+        self.steps.iter().find(|s| s.id == id)
+    }
+
+    fn step_mut(&mut self, id: &str) -> Result<&mut PlanStep, DecompositionError> {
+        self.steps
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or_else(|| DecompositionError::UnknownStep(id.to_owned()))
+    }
+
+    /// The next step ready to run: the first Pending step whose dependencies are all Done
+    /// (or Skipped). Returns its id, or `None` when nothing is runnable right now.
+    pub fn next_runnable(&self) -> Option<String> {
+        self.steps
+            .iter()
+            .find(|step| {
+                step.status == StepStatus::Pending
+                    && step.depends_on.iter().all(|dep| {
+                        matches!(
+                            self.step(dep).map(|s| s.status),
+                            Some(StepStatus::Done) | Some(StepStatus::Skipped)
+                        )
+                    })
+            })
+            .map(|step| step.id.clone())
+    }
+
+    /// Mark a step Running and count the attempt.
+    pub fn start(&mut self, id: &str) -> Result<(), DecompositionError> {
+        let step = self.step_mut(id)?;
+        step.status = StepStatus::Running;
+        step.attempts += 1;
+        Ok(())
+    }
+
+    /// Mark a step Done, backed by objective execution evidence. A step that executed
+    /// nothing observable cannot be completed on the model's word alone.
+    pub fn complete(&mut self, id: &str, evidence: StepEvidence) -> Result<(), DecompositionError> {
+        if evidence.executed_actions.is_empty() {
+            return Err(DecompositionError::UnverifiedCompletion(id.to_owned()));
+        }
+        let step = self.step_mut(id)?;
+        step.status = StepStatus::Done;
+        step.evidence = Some(evidence);
+        Ok(())
+    }
+
+    /// Fail a step: retry if its attempt budget remains, otherwise mark it Failed.
+    pub fn fail(&mut self, id: &str) -> Result<StepProgress, DecompositionError> {
+        let step = self.step_mut(id)?;
+        if step.attempts < step.max_attempts {
+            step.status = StepStatus::Pending;
+            Ok(StepProgress::Retrying {
+                attempt: step.attempts,
+                max: step.max_attempts,
+            })
+        } else {
+            step.status = StepStatus::Failed;
+            Ok(StepProgress::Exhausted)
+        }
+    }
+
+    /// Every step is Done or Skipped.
+    pub fn is_complete(&self) -> bool {
+        self.steps
+            .iter()
+            .all(|s| matches!(s.status, StepStatus::Done | StepStatus::Skipped))
+    }
+
+    /// Any step has exhausted its retries.
+    pub fn is_failed(&self) -> bool {
+        self.steps.iter().any(|s| s.status == StepStatus::Failed)
+    }
+
+    pub fn to_json(&self) -> serde_json::Result<String> {
+        serde_json::to_string_pretty(self)
+    }
+    pub fn from_json(json: &str) -> serde_json::Result<Self> {
+        serde_json::from_str(json)
+    }
+}
+
+/// Kahn's algorithm: returns true if the dependency graph has a cycle.
+fn has_cycle(steps: &[PlanStep]) -> bool {
+    use std::collections::HashMap;
+    let mut indegree: HashMap<&str, usize> = steps.iter().map(|s| (s.id.as_str(), 0)).collect();
+    for step in steps {
+        for _dep in &step.depends_on {
+            *indegree.get_mut(step.id.as_str()).unwrap() += 1;
+        }
+    }
+    let mut queue: Vec<&str> = indegree
+        .iter()
+        .filter_map(|(id, deg)| if *deg == 0 { Some(*id) } else { None })
+        .collect();
+    let mut removed = 0;
+    while let Some(id) = queue.pop() {
+        removed += 1;
+        for step in steps {
+            if step.depends_on.iter().any(|d| d == id) {
+                let entry = indegree.get_mut(step.id.as_str()).unwrap();
+                *entry -= 1;
+                if *entry == 0 {
+                    queue.push(step.id.as_str());
+                }
+            }
+        }
+    }
+    removed != steps.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan() -> TaskPlan {
+        TaskPlan::new(
+            "refactor module",
+            vec![
+                PlanStep::new("locate", "find the code", 2, vec![]),
+                PlanStep::new("edit", "apply the change", 2, vec!["locate".into()]),
+                PlanStep::new("verify", "run tests", 3, vec!["edit".into()]),
+            ],
+        )
+        .unwrap()
+    }
+
+    fn evidence() -> StepEvidence {
+        StepEvidence {
+            executed_actions: vec!["fs.read".into()],
+            effectful: false,
+        }
+    }
+
+    #[test]
+    fn next_runnable_respects_dependencies() {
+        let mut p = plan();
+        assert_eq!(p.next_runnable().as_deref(), Some("locate"));
+        p.start("locate").unwrap();
+        // edit not runnable until locate is done
+        assert_eq!(p.next_runnable(), None);
+        p.complete("locate", evidence()).unwrap();
+        assert_eq!(p.next_runnable().as_deref(), Some("edit"));
+    }
+
+    #[test]
+    fn completing_steps_advances_to_completion() {
+        let mut p = plan();
+        for id in ["locate", "edit", "verify"] {
+            assert_eq!(p.next_runnable().as_deref(), Some(id));
+            p.start(id).unwrap();
+            p.complete(id, evidence()).unwrap();
+        }
+        assert!(p.is_complete());
+        assert!(!p.is_failed());
+        assert_eq!(p.next_runnable(), None);
+    }
+
+    #[test]
+    fn completing_without_evidence_is_unverified() {
+        let mut p = plan();
+        p.start("locate").unwrap();
+        assert_eq!(
+            p.complete("locate", StepEvidence::default()),
+            Err(DecompositionError::UnverifiedCompletion("locate".into()))
+        );
+        // rejected -> the step is not marked Done
+        assert_eq!(p.steps[0].status, StepStatus::Running);
+        assert!(!p.is_complete());
+    }
+
+    #[test]
+    fn tiered_retry_then_exhaustion() {
+        let mut p = plan(); // "edit" has max_attempts 2
+        p.complete("locate", evidence()).unwrap();
+        p.start("edit").unwrap();
+        assert_eq!(
+            p.fail("edit").unwrap(),
+            StepProgress::Retrying { attempt: 1, max: 2 }
+        );
+        // retryable -> pending again
+        assert_eq!(p.next_runnable().as_deref(), Some("edit"));
+        p.start("edit").unwrap();
+        assert_eq!(p.fail("edit").unwrap(), StepProgress::Exhausted);
+        assert!(p.is_failed());
+        assert_eq!(p.next_runnable(), None);
+    }
+
+    #[test]
+    fn duplicate_unknown_dep_and_cycle_are_rejected() {
+        assert_eq!(
+            TaskPlan::new(
+                "t",
+                vec![
+                    PlanStep::new("a", "", 1, vec![]),
+                    PlanStep::new("a", "", 1, vec![]),
+                ],
+            ),
+            Err(DecompositionError::DuplicateStep("a".into()))
+        );
+        assert_eq!(
+            TaskPlan::new("t", vec![PlanStep::new("a", "", 1, vec!["ghost".into()])]),
+            Err(DecompositionError::UnknownDependency {
+                step: "a".into(),
+                dependency: "ghost".into()
+            })
+        );
+        assert_eq!(
+            TaskPlan::new(
+                "t",
+                vec![
+                    PlanStep::new("a", "", 1, vec!["b".into()]),
+                    PlanStep::new("b", "", 1, vec!["a".into()]),
+                ],
+            ),
+            Err(DecompositionError::DependencyCycle)
+        );
+        assert_eq!(
+            TaskPlan::new("t", Vec::new()),
+            Err(DecompositionError::Empty)
+        );
+    }
+
+    #[test]
+    fn plan_round_trips_through_json() {
+        let mut p = plan();
+        p.start("locate").unwrap();
+        p.complete("locate", evidence()).unwrap();
+        let restored = TaskPlan::from_json(&p.to_json().unwrap()).unwrap();
+        assert_eq!(restored, p);
+    }
+}

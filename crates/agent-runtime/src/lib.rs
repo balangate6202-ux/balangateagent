@@ -44,6 +44,10 @@ pub mod n8n_executor;
 #[cfg(feature = "desktop-office-pack")]
 pub mod search;
 
+// --- Autonomy Pack ---
+#[cfg(feature = "autonomy-pack")]
+pub mod autonomy;
+
 // --- Collaboration Pack ---
 #[cfg(feature = "collaboration-pack")]
 pub mod collaboration;
@@ -83,6 +87,12 @@ pub use n8n_executor::N8nExecutor;
 #[cfg(feature = "desktop-office-pack")]
 pub use search::{
     SearchExecutor, SearchProvider, SearchResult, TavilyProvider, WebSearch, format_citations,
+};
+
+// --- Autonomy Pack re-exports ---
+#[cfg(feature = "autonomy-pack")]
+pub use autonomy::{
+    DecompositionError, PlanStep, StepEvidence, StepProgress, StepStatus, TaskPlan,
 };
 
 // --- Collaboration Pack re-exports ---

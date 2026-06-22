@@ -29,8 +29,8 @@ compiled, plus capability packs enabled by cargo features:
 | Core base | always | model gateway, dispatch/policy gate, agent session, composite executor, prompt fragments, skills, MCP, egress guard, routing, IPC, config |
 | Code Pack | `code-pack` (default) | `executor` (read + TOCTOU-safe `apply_patch`), `shell`, `git_changeset` |
 | Desktop & Office Pack | `desktop-office-pack` | `search` (web), `n8n_executor` |
-| Autonomy Pack | `autonomy-pack` | reserved (checkpoint persistence, decomposition) |
-| Collaboration Pack | `collaboration-pack` | reserved (multi-agent delegation) |
+| Autonomy Pack | `autonomy-pack` | `autonomy` — task decomposition (validated DAG + tiered retry); checkpoint/anti-replay is in the base |
+| Collaboration Pack | `collaboration-pack` | `delegation` (grant algebra + cascade + runtime gate) + `collaboration` (untrusted messages, work-circle posts) |
 
 `cargo build -p agent-runtime --no-default-features` compiles the base alone; the
 `desktop-office-pack` pulls in `n8n-client` only when enabled.

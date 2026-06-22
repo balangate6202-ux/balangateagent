@@ -140,6 +140,58 @@ pub enum DelegationError {
 pub const MAX_DEPTH: u8 = 3;
 pub const MAX_FANOUT: usize = 8;
 
+/// A session-side snapshot of a grant's authority, consulted before every tool call so
+/// the delegation actually constrains execution (not just the grant algebra). The
+/// runtime refreshes `status` when the kernel suspends/terminates the grant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DelegationContext {
+    pub grant_id: GrantId,
+    pub status: GrantStatus,
+    pub tool_grants: Vec<String>,
+    pub remaining_calls: u32,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum DelegationDenied {
+    #[error("delegation grant is not active")]
+    NotActive,
+    #[error("tool {0:?} is not granted by the delegation")]
+    NotGranted(String),
+    #[error("delegation tool-call budget is exhausted")]
+    BudgetExhausted,
+}
+
+impl DelegationContext {
+    pub fn from_grant(grant: &DelegationGrant) -> Self {
+        Self {
+            grant_id: grant.id,
+            status: grant.status,
+            tool_grants: grant.tool_grants.clone(),
+            remaining_calls: grant.budget.tool_calls,
+        }
+    }
+
+    /// Authorize a tool call under this grant, consuming one tool-call from its budget.
+    pub fn authorize(&mut self, function_name: &str) -> Result<(), DelegationDenied> {
+        if self.status != GrantStatus::Active {
+            return Err(DelegationDenied::NotActive);
+        }
+        if !self.tool_grants.iter().any(|t| t == function_name) {
+            return Err(DelegationDenied::NotGranted(function_name.to_owned()));
+        }
+        if self.remaining_calls == 0 {
+            return Err(DelegationDenied::BudgetExhausted);
+        }
+        self.remaining_calls -= 1;
+        Ok(())
+    }
+
+    /// Refresh the cached status (e.g. after a kernel suspend/terminate cascade).
+    pub fn set_status(&mut self, status: GrantStatus) {
+        self.status = status;
+    }
+}
+
 /// Near-L3 proxy: delegating Confidential/Restricted authority needs human approval.
 /// The production kernel also flags grants whose tools carry external/delete/escalation
 /// capability.

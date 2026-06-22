@@ -90,6 +90,6 @@ pub use search::{
 pub use collaboration::{PostError, Recipient, UntrustedMessage, WorkCirclePost, validate_post};
 #[cfg(feature = "collaboration-pack")]
 pub use delegation::{
-    ApprovalOutcome, Budget, DelegationError, DelegationGrant, DelegationKernel, GrantRequest,
-    GrantStatus,
+    ApprovalOutcome, Budget, DelegationContext, DelegationDenied, DelegationError, DelegationGrant,
+    DelegationKernel, GrantRequest, GrantStatus,
 };

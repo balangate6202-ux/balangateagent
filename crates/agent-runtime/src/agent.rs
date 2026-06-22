@@ -118,6 +118,10 @@ pub struct AgentSession<M, E> {
     /// Ids of tool calls that have already executed, so a restored or replayed call is
     /// not run a second time (restart anti-replay).
     executed_call_ids: Vec<String>,
+    /// When the session runs under a delegation, calls are additionally constrained to
+    /// the grant's tool set, budget, and status.
+    #[cfg(feature = "collaboration-pack")]
+    delegation: Option<crate::delegation::DelegationContext>,
 }
 
 impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
@@ -171,7 +175,32 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
             turns: 0,
             pending: VecDeque::new(),
             executed_call_ids: Vec::new(),
+            #[cfg(feature = "collaboration-pack")]
+            delegation: None,
         }
+    }
+
+    /// Run this session under a delegation grant: tool calls are additionally restricted
+    /// to the grant's tool set, consume its tool-call budget, and are denied when the
+    /// grant is not active.
+    #[cfg(feature = "collaboration-pack")]
+    pub fn under_delegation(mut self, context: crate::delegation::DelegationContext) -> Self {
+        self.delegation = Some(context);
+        self
+    }
+
+    /// Delegation gate: returns a denial reason if the call is outside the active grant,
+    /// consuming one tool-call from its budget on success. A no-op without the feature.
+    #[cfg(feature = "collaboration-pack")]
+    fn delegation_denial(&mut self, function_name: &str) -> Option<String> {
+        self.delegation
+            .as_mut()
+            .and_then(|ctx| ctx.authorize(function_name).err().map(|e| e.to_string()))
+    }
+
+    #[cfg(not(feature = "collaboration-pack"))]
+    fn delegation_denial(&mut self, _function_name: &str) -> Option<String> {
+        None
     }
 
     /// Capture the session's resumable state for persistence across restarts.
@@ -211,6 +240,8 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
             turns: checkpoint.turns,
             pending: checkpoint.pending.into_iter().collect(),
             executed_call_ids: checkpoint.executed_call_ids,
+            #[cfg(feature = "collaboration-pack")]
+            delegation: None,
         }
     }
 
@@ -329,6 +360,12 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
                             ),
                         },
                     );
+                    continue;
+                }
+                // Delegation gate: restrict to the grant's tool set/budget/status.
+                if let Some(reason) = self.delegation_denial(&call.function.name) {
+                    self.pending.pop_front();
+                    self.record_dispatch(&call, Dispatch::Denied { reason });
                     continue;
                 }
                 let dispatch =

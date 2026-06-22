@@ -92,6 +92,23 @@ fn external_side_effect_remains_l3_even_if_capability_claims_read_only() {
 }
 
 #[test]
+fn local_write_requires_l2_preview_not_l3() {
+    // Not read-only, no external side effect: a reversible local write.
+    let invocation = ToolInvocation::new("fs", "patch", json!({"text": "x"}));
+    let capability = ConnectorCapability {
+        declared_read_only: false,
+        has_external_side_effect: false,
+    };
+    assert!(matches!(
+        evaluate_invocation(&invocation, Some(capability)),
+        PolicyDecision::RequireApproval {
+            risk: RiskLevel::L2,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn explicit_read_only_connector_action_is_allowed_at_l1() {
     let invocation = ToolInvocation::new("mcp", "search", json!({"query": "status"}));
     let capability = ConnectorCapability::read_only();

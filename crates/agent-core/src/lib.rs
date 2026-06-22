@@ -288,9 +288,12 @@ pub fn evaluate_invocation(
         Some(capability) if capability.declared_read_only => PolicyDecision::Allow {
             risk: RiskLevel::L1,
         },
+        // A local, non-external write (e.g. a file edit) is L2: it needs preview/confirm
+        // but is reversible and not an exfiltration/escalation. L3 is reserved for
+        // external send, delete, and privilege escalation.
         Some(_) => PolicyDecision::RequireApproval {
-            risk: RiskLevel::L3,
-            reasons: vec!["undeclared connector capability".into()],
+            risk: RiskLevel::L2,
+            reasons: vec!["local write requires preview".into()],
         },
     }
 }

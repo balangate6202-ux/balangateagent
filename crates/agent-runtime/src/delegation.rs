@@ -37,14 +37,30 @@ impl Budget {
     fn strictly_less_than(&self, other: &Budget) -> bool {
         self.tokens < other.tokens || self.tool_calls < other.tool_calls
     }
+    fn add(&self, other: &Budget) -> Budget {
+        Budget {
+            tokens: self.tokens + other.tokens,
+            tool_calls: self.tool_calls + other.tool_calls,
+        }
+    }
+    const ZERO: Budget = Budget {
+        tokens: 0,
+        tool_calls: 0,
+    };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GrantStatus {
     Active,
+    /// Recoverable: a parent-suspend cascade pauses the subtree without cancelling
+    /// in-flight calls; each node is resumed individually after its own reconcile.
     Suspended,
     Revoked,
     Expired,
+    /// Terminal: a parent-terminate cascade cancels in-flight work and freezes side
+    /// effects as non-replayable (the runtime keeps them in the checkpoint's executed
+    /// set); unused budget is reclaimed to the parent.
+    Terminated,
 }
 
 /// A delegation authorization. The live model/executor are rejoined elsewhere; this is
@@ -115,6 +131,10 @@ pub enum DelegationError {
     ApprovalDenied,
     #[error("delegation approval timed out")]
     ApprovalTimedOut,
+    #[error("grant is not suspended and cannot be resumed")]
+    NotSuspended,
+    #[error("grant cannot resume until its reconcile passes")]
+    ReconcileRequired,
 }
 
 pub const MAX_DEPTH: u8 = 3;
@@ -293,6 +313,71 @@ impl DelegationKernel {
         }
     }
 
+    /// Parent-suspend cascade: recoverably suspend the grant and all descendants. Does
+    /// not cancel in-flight work and does not reclaim budget (the subtree can resume).
+    pub fn suspend(&mut self, id: GrantId) {
+        for node in self.subtree(id) {
+            if let Some(grant) = self.grants.get_mut(&node)
+                && grant.status == GrantStatus::Active
+            {
+                grant.status = GrantStatus::Suspended;
+            }
+        }
+    }
+
+    /// Parent-terminate cascade: terminally stop the grant and all descendants, freeze
+    /// their side effects as non-replayable, and reclaim the subtree's unused budget to
+    /// the parent above it.
+    pub fn terminate(&mut self, id: GrantId) {
+        let subtree = self.subtree(id);
+        let reclaimed = subtree
+            .iter()
+            .filter_map(|node| self.grants.get(node))
+            .fold(Budget::ZERO, |acc, grant| acc.add(&grant.budget));
+        if let Some(parent_id) = self.grants.get(&id).and_then(|g| g.parent_grant)
+            && let Some(parent) = self.grants.get_mut(&parent_id)
+        {
+            parent.budget = parent.budget.add(&reclaimed);
+        }
+        for node in subtree {
+            if let Some(grant) = self.grants.get_mut(&node) {
+                grant.status = GrantStatus::Terminated;
+                grant.budget = Budget::ZERO;
+            }
+        }
+    }
+
+    /// Resume a single suspended grant — per-node, never cascading to children. `reconciled`
+    /// is the result of the node's own `resume_after_reconcile` (no pending side effects,
+    /// boundary unchanged); a parent resuming does not revive its children automatically.
+    pub fn resume(&mut self, id: GrantId, reconciled: bool) -> Result<(), DelegationError> {
+        let grant = self
+            .grants
+            .get_mut(&id)
+            .ok_or(DelegationError::ParentNotActive)?;
+        if grant.status != GrantStatus::Suspended {
+            return Err(DelegationError::NotSuspended);
+        }
+        if !reconciled {
+            return Err(DelegationError::ReconcileRequired);
+        }
+        grant.status = GrantStatus::Active;
+        Ok(())
+    }
+
+    /// The grant plus all of its descendants (breadth-first).
+    fn subtree(&self, id: GrantId) -> Vec<GrantId> {
+        let mut out = vec![id];
+        let mut i = 0;
+        while i < out.len() {
+            if let Some(children) = self.children.get(&out[i]) {
+                out.extend(children.iter().copied());
+            }
+            i += 1;
+        }
+        out
+    }
+
     /// Check a grant may still be used at logical time `now`. Called before every
     /// delegated action: revoked/suspended/expired grants are denied immediately.
     pub fn check_usable(&self, id: GrantId, now: u64) -> Result<(), DelegationError> {
@@ -301,7 +386,10 @@ impl DelegationKernel {
             .get(&id)
             .ok_or(DelegationError::ParentNotActive)?;
         match grant.status {
-            GrantStatus::Revoked | GrantStatus::Suspended | GrantStatus::Expired => {
+            GrantStatus::Revoked
+            | GrantStatus::Suspended
+            | GrantStatus::Expired
+            | GrantStatus::Terminated => {
                 return Err(DelegationError::ParentNotActive);
             }
             GrantStatus::Active => {}
@@ -611,6 +699,87 @@ mod tests {
             .unwrap();
         assert!(kernel.check_usable(other, 79).is_ok());
         assert!(kernel.check_usable(other, 80).is_err());
+    }
+
+    /// root -> child -> grandchild, each narrowing via budget. Returns (kernel, ids).
+    fn three_level_tree() -> (DelegationKernel, [GrantId; 3]) {
+        let (mut kernel, root) = kernel_with_root();
+        let child = kernel
+            .issue(
+                root,
+                request_with_budget("child", 600, 8),
+                ApprovalOutcome::NotEvaluated,
+            )
+            .unwrap();
+        let grandchild = kernel
+            .issue(
+                child,
+                request_with_budget("grand", 300, 4),
+                ApprovalOutcome::NotEvaluated,
+            )
+            .unwrap();
+        (kernel, [root, child, grandchild])
+    }
+
+    #[test]
+    fn parent_suspend_cascades_recoverably_without_budget_change() {
+        let (mut kernel, [root, child, grand]) = three_level_tree();
+        let child_budget_before = kernel.get(child).unwrap().budget;
+        kernel.suspend(root);
+        for id in [root, child, grand] {
+            assert_eq!(kernel.get(id).unwrap().status, GrantStatus::Suspended);
+            assert!(kernel.check_usable(id, 0).is_err());
+        }
+        // recoverable: budget is untouched
+        assert_eq!(kernel.get(child).unwrap().budget, child_budget_before);
+    }
+
+    #[test]
+    fn parent_terminate_cascades_and_reclaims_budget() {
+        let (mut kernel, [root, child, grand]) = three_level_tree();
+        // root started with 1000, issued child(600) -> 400 remaining.
+        assert_eq!(kernel.get(root).unwrap().budget.tokens, 400);
+        // child started with 600, issued grand(300) -> 300 remaining.
+        // subtree(child) budget = child(300) + grand(300) = 600 -> returns to root.
+        kernel.terminate(child);
+        for id in [child, grand] {
+            assert_eq!(kernel.get(id).unwrap().status, GrantStatus::Terminated);
+            assert_eq!(kernel.get(id).unwrap().budget, Budget::ZERO);
+        }
+        assert_eq!(kernel.get(root).unwrap().budget.tokens, 400 + 600);
+        assert_eq!(kernel.get(root).unwrap().status, GrantStatus::Active);
+    }
+
+    #[test]
+    fn resume_is_per_node_and_requires_reconcile() {
+        let (mut kernel, [root, child, grand]) = three_level_tree();
+        kernel.suspend(root);
+
+        // Parent resume does NOT revive children.
+        kernel.resume(root, true).unwrap();
+        assert_eq!(kernel.get(root).unwrap().status, GrantStatus::Active);
+        assert_eq!(kernel.get(child).unwrap().status, GrantStatus::Suspended);
+        assert_eq!(kernel.get(grand).unwrap().status, GrantStatus::Suspended);
+
+        // A child cannot resume until its own reconcile passes.
+        assert_eq!(
+            kernel.resume(child, false),
+            Err(DelegationError::ReconcileRequired)
+        );
+        assert_eq!(kernel.get(child).unwrap().status, GrantStatus::Suspended);
+        kernel.resume(child, true).unwrap();
+        assert_eq!(kernel.get(child).unwrap().status, GrantStatus::Active);
+        // grandchild still suspended (independent reconcile)
+        assert_eq!(kernel.get(grand).unwrap().status, GrantStatus::Suspended);
+    }
+
+    #[test]
+    fn resuming_a_non_suspended_grant_is_rejected() {
+        let (mut kernel, [root, _, _]) = three_level_tree();
+        assert_eq!(
+            kernel.resume(root, true),
+            Err(DelegationError::NotSuspended)
+        );
     }
 
     #[test]

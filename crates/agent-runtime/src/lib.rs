@@ -46,6 +46,8 @@ pub mod search;
 
 // --- Collaboration Pack ---
 #[cfg(feature = "collaboration-pack")]
+pub mod collaboration;
+#[cfg(feature = "collaboration-pack")]
 pub mod delegation;
 
 // --- Core base re-exports ---
@@ -84,6 +86,8 @@ pub use search::{
 };
 
 // --- Collaboration Pack re-exports ---
+#[cfg(feature = "collaboration-pack")]
+pub use collaboration::{PostError, Recipient, UntrustedMessage, WorkCirclePost, validate_post};
 #[cfg(feature = "collaboration-pack")]
 pub use delegation::{
     ApprovalOutcome, Budget, DelegationError, DelegationGrant, DelegationKernel, GrantRequest,

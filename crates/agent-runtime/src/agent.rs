@@ -13,16 +13,17 @@ use std::collections::VecDeque;
 
 use agent_core::{ApprovalCard, TaskEvent, TaskState, transition};
 use anyhow::{Result, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::checkpoint::Checkpoint;
 use crate::dispatch::{Dispatch, ToolExecutor, ToolRegistry, dispatch_tool_call};
 use crate::model::{ChatMessage, Model, WireToolCall};
 
 const MAX_TURNS: u32 = 12;
 
 /// One entry in the task audit trail: what the model tried and what the gate decided.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DispatchRecord {
     pub tool: String,
     pub action: String,
@@ -106,6 +107,7 @@ pub struct AgentSession<M, E> {
     /// When a skill is active, only these tool function names may be called; others are
     /// denied at dispatch even though they remain in the registry.
     allowed_tools: Option<Vec<String>>,
+    task: String,
     transcript: Vec<ChatMessage>,
     audit: Vec<DispatchRecord>,
     state: TaskState,
@@ -113,6 +115,9 @@ pub struct AgentSession<M, E> {
     /// Unprocessed tool calls from the current assistant turn. When the session is
     /// `AwaitingApproval`, the front of this queue is the call awaiting a decision.
     pending: VecDeque<WireToolCall>,
+    /// Ids of tool calls that have already executed, so a restored or replayed call is
+    /// not run a second time (restart anti-replay).
+    executed_call_ids: Vec<String>,
 }
 
 impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
@@ -159,12 +164,59 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
             tools,
             system_prompt,
             allowed_tools,
+            task: String::new(),
             transcript: Vec::new(),
             audit: Vec::new(),
             state: TaskState::Planning,
             turns: 0,
             pending: VecDeque::new(),
+            executed_call_ids: Vec::new(),
         }
+    }
+
+    /// Capture the session's resumable state for persistence across restarts.
+    pub fn checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            task: self.task.clone(),
+            system_prompt: self.system_prompt.clone(),
+            allowed_tools: self.allowed_tools.clone(),
+            transcript: self.transcript.clone(),
+            audit: self.audit.clone(),
+            state: self.state,
+            turns: self.turns,
+            pending: self.pending.iter().cloned().collect(),
+            executed_call_ids: self.executed_call_ids.clone(),
+        }
+    }
+
+    /// Rebuild a session from a checkpoint plus a freshly constructed model, registry,
+    /// and executor. The conversation, audit, lifecycle state, and the executed-call
+    /// set are restored, so resuming does not re-run already-executed side effects.
+    pub fn restore(model: M, registry: ToolRegistry, executor: E, checkpoint: Checkpoint) -> Self {
+        let tools = match &checkpoint.allowed_tools {
+            Some(grants) => registry.schema_for(grants),
+            None => registry.schema(),
+        };
+        Self {
+            model,
+            registry,
+            executor,
+            tools,
+            system_prompt: checkpoint.system_prompt,
+            allowed_tools: checkpoint.allowed_tools,
+            task: checkpoint.task,
+            transcript: checkpoint.transcript,
+            audit: checkpoint.audit,
+            state: checkpoint.state,
+            turns: checkpoint.turns,
+            pending: checkpoint.pending.into_iter().collect(),
+            executed_call_ids: checkpoint.executed_call_ids,
+        }
+    }
+
+    /// Resume driving a restored session from where its checkpoint left off.
+    pub async fn resume(&mut self) -> Result<AgentOutcome> {
+        self.drive().await
     }
 
     pub fn state(&self) -> TaskState {
@@ -180,6 +232,7 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
         if self.state != TaskState::Planning {
             bail!("session has already started");
         }
+        self.task = task.to_owned();
         self.transcript = vec![
             ChatMessage::new("system", self.system_prompt.clone()),
             ChatMessage::new("user", task),
@@ -244,6 +297,23 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
     async fn drive(&mut self) -> Result<AgentOutcome> {
         loop {
             while let Some(call) = self.pending.front().cloned() {
+                // Restart anti-replay: a call that already executed (per the restored
+                // checkpoint, or a duplicated id) is never run a second time.
+                if self.executed_call_ids.iter().any(|id| id == &call.id) {
+                    self.pending.pop_front();
+                    let (tool, action) = self.tool_action(&call);
+                    self.audit.push(DispatchRecord {
+                        tool,
+                        action,
+                        decision: "skipped_replay".into(),
+                        detail: "already executed (anti-replay)".into(),
+                    });
+                    self.transcript.push(ChatMessage::tool_result(
+                        &call.id,
+                        json!({ "ok": true, "replayed": true }).to_string(),
+                    ));
+                    continue;
+                }
                 // An active skill restricts callable tools to its grant set, even
                 // though non-granted tools remain registered.
                 if let Some(allowed) = &self.allowed_tools
@@ -392,6 +462,9 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
         payload: Value,
     ) {
         let payload_str = payload.to_string();
+        if decision.starts_with("executed") {
+            self.executed_call_ids.push(call_id.to_owned());
+        }
         self.audit.push(DispatchRecord {
             tool: tool.clone(),
             action: action.clone(),

@@ -51,6 +51,7 @@ compiled, plus capability packs enabled by cargo features:
 | Objective completion evidence (audit-derived, not the model's word) | ✅ |
 | L0–L3 ladder: L1 read / L2 local-write preview / L3 external·escalation | ✅ |
 | Secret-store indirection + Windows DPAPI backend | ✅ |
+| Checkpoint persistence + restart anti-replay (executed-call set) | ✅ |
 | Git change-set (base revision, diff, discard, compare) | ✅ |
 | Web search tool (Tavily + fallback, egress-scanned, citations) | ✅ |
 | Shell tool (approval-gated, risk-ranked, deadline + cwd confinement) | ✅ |

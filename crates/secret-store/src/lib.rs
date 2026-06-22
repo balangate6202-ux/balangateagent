@@ -59,7 +59,12 @@ impl fmt::Debug for SecretString {
 pub enum SecretError {
     #[error("secret {0:?} is not available")]
     NotFound(String),
+    #[error("failed to decrypt secret {0:?}")]
+    DecryptFailed(String),
 }
+
+#[cfg(windows)]
+pub mod dpapi;
 
 /// Resolves a `SecretRef` to its value at the point of use.
 pub trait SecretStore {

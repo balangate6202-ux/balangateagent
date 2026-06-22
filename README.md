@@ -47,7 +47,10 @@ compiled, plus capability packs enabled by cargo features:
 | Resumable approval (grant/deny, mid-turn) | ✅ |
 | Classification-based routing + cloud egress approval | ✅ |
 | Content-level egress secret scanning (outbound payloads) | ✅ |
-| Secret-store indirection (`SecretString`, redacted; DPAPI backend pending) | ✅ |
+| Inbound prompt-injection interception (tool results framed untrusted) | ✅ |
+| Objective completion evidence (audit-derived, not the model's word) | ✅ |
+| L0–L3 ladder: L1 read / L2 local-write preview / L3 external·escalation | ✅ |
+| Secret-store indirection + Windows DPAPI backend | ✅ |
 | Git change-set (base revision, diff, discard, compare) | ✅ |
 | Web search tool (Tavily + fallback, egress-scanned, citations) | ✅ |
 | Shell tool (approval-gated, risk-ranked, deadline + cwd confinement) | ✅ |

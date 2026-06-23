@@ -8,10 +8,15 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use agent_core::ConnectorCapability;
-use anyhow::Result;
-use serde_json::Value;
+use anyhow::{Result, anyhow, bail};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::Mutex;
 
 use crate::dispatch::{ToolExecutor, ToolRegistry, ToolSpec};
 use crate::egress_guard::{EgressDecision, screen};
@@ -104,6 +109,153 @@ impl<T: McpTransport> ToolExecutor for McpExecutor<T> {
                 .map_err(|error| error.to_string())
         }
     }
+}
+
+/// A real MCP transport over a child process's stdio, speaking newline-delimited
+/// JSON-RPC 2.0. It performs the `initialize` handshake on connect, then serves
+/// `tools/list` and `tools/call`. The connection is serialized behind a mutex so
+/// request/response ids correlate without a separate dispatcher.
+pub struct StdioMcpTransport {
+    conn: Mutex<Connection>,
+    next_id: AtomicU64,
+}
+
+struct Connection {
+    // Kept so the child is killed on drop; not read directly.
+    _child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl StdioMcpTransport {
+    /// Spawn the MCP server `command args...` and complete the initialize handshake.
+    pub async fn connect(command: &str, args: &[&str]) -> Result<Self> {
+        let mut child = Command::new(command)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow!("child has no stdin"))?;
+        let stdout = BufReader::new(
+            child
+                .stdout
+                .take()
+                .ok_or_else(|| anyhow!("child has no stdout"))?,
+        );
+        let transport = Self {
+            conn: Mutex::new(Connection {
+                _child: child,
+                stdin,
+                stdout,
+            }),
+            next_id: AtomicU64::new(1),
+        };
+        transport.initialize().await?;
+        Ok(transport)
+    }
+
+    async fn initialize(&self) -> Result<()> {
+        self.request(
+            "initialize",
+            json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "desktop-agent", "version": "0.1.0"}
+            }),
+        )
+        .await?;
+        // The `initialized` notification carries no id and expects no response.
+        let mut conn = self.conn.lock().await;
+        write_line(
+            &mut conn.stdin,
+            &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        )
+        .await
+    }
+
+    /// Send a JSON-RPC request and read replies until the matching id, returning its
+    /// `result` (or erroring on a JSON-RPC `error`).
+    async fn request(&self, method: &str, params: Value) -> Result<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut conn = self.conn.lock().await;
+        write_line(
+            &mut conn.stdin,
+            &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+        )
+        .await?;
+
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if conn.stdout.read_line(&mut line).await? == 0 {
+                bail!("mcp server closed the connection");
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let message: Value = serde_json::from_str(trimmed)?;
+            if message.get("id").and_then(Value::as_u64) != Some(id) {
+                continue; // a notification or another id; ignore
+            }
+            if let Some(error) = message.get("error") {
+                bail!("mcp server error: {error}");
+            }
+            return Ok(message.get("result").cloned().unwrap_or(Value::Null));
+        }
+    }
+}
+
+async fn write_line(stdin: &mut ChildStdin, message: &Value) -> Result<()> {
+    stdin.write_all(message.to_string().as_bytes()).await?;
+    stdin.write_all(b"\n").await?;
+    stdin.flush().await?;
+    Ok(())
+}
+
+impl McpTransport for StdioMcpTransport {
+    fn list_tools(&self) -> BoxFuture<'_, Vec<McpToolSpec>> {
+        Box::pin(async move {
+            let result = self.request("tools/list", json!({})).await?;
+            let tools = result
+                .get("tools")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            Ok(tools
+                .into_iter()
+                .map(|tool| McpToolSpec {
+                    name: string_field(&tool, "name"),
+                    description: string_field(&tool, "description"),
+                    // MCP calls it `inputSchema`; map it onto our parameter schema.
+                    parameters_schema: tool
+                        .get("inputSchema")
+                        .cloned()
+                        .unwrap_or_else(|| json!({"type": "object"})),
+                })
+                .collect())
+        })
+    }
+
+    fn call_tool<'a>(&'a self, name: &'a str, args: &'a Value) -> BoxFuture<'a, Value> {
+        Box::pin(async move {
+            self.request("tools/call", json!({"name": name, "arguments": args}))
+                .await
+        })
+    }
+}
+
+fn string_field(value: &Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
 }
 
 #[cfg(test)]

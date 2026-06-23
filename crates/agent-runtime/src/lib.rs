@@ -64,7 +64,10 @@ pub use egress_guard::{EgressDecision, SecretFinding, screen as screen_egress};
 pub use injection_guard::{InjectionFinding, frame_untrusted, scan_injection};
 pub use ipc::{ClientRequest, FrameDecoder, ServerEvent, encode};
 pub use ipc_server::{serve, serve_tcp_once};
-pub use mcp::{McpCapabilityCatalog, McpExecutor, McpToolSpec, McpTransport, register_mcp_tools};
+pub use mcp::{
+    McpCapabilityCatalog, McpExecutor, McpToolSpec, McpTransport, StdioMcpTransport,
+    register_mcp_tools,
+};
 pub use model::{
     AssistantTurn, ChatMessage, CloudProvider, LlamaProvider, Model, ScriptedModel, WireToolCall,
 };

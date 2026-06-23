@@ -142,10 +142,10 @@ listed and read workspace files through the policy gate and answered correctly.
   `agent-runtime::ipc` plus the `ipc_server::serve` loop is its complete interface.
 - **Token streaming**: `ServerEvent::Token` is defined but not emitted — the model
   gateway returns whole turns. A streaming gateway slots into the existing serve loop.
-- **MCP transport**: `McpTransport` is implemented for tests via a mock; the stdio /
-  HTTP transport to a real MCP server is the remaining binding. Side-effecting MCP
-  tools already work through the approval path (catalogue them with a side-effect
-  capability); only the real transport is outstanding.
+- **MCP transport**: a real `StdioMcpTransport` connects to an MCP server over
+  newline-delimited JSON-RPC 2.0 (initialize handshake, `tools/list`, `tools/call`);
+  an HTTP/SSE transport is the remaining variant. Side-effecting MCP tools work through
+  the approval path (catalogue them with a side-effect capability).
 - **named-pipe transport**: `serve` is stream-generic; a Windows named-pipe binding can
   be added alongside `serve_tcp_once` as a hardening option.
 - **DPAPI secret backend**: `SecretStore` is implemented for env/in-memory; the Windows

@@ -67,8 +67,8 @@ pub use ipc::{ClientRequest, FrameDecoder, ServerEvent, encode};
 pub use ipc_server::serve_pipe_once;
 pub use ipc_server::{serve, serve_tcp_once};
 pub use mcp::{
-    McpCapabilityCatalog, McpExecutor, McpToolSpec, McpTransport, StdioMcpTransport,
-    register_mcp_tools,
+    HttpMcpTransport, McpCapabilityCatalog, McpExecutor, McpToolSpec, McpTransport,
+    StdioMcpTransport, register_mcp_tools,
 };
 pub use model::{
     AssistantTurn, ChatMessage, CloudProvider, LlamaProvider, Model, ScriptedModel, WireToolCall,

@@ -222,23 +222,7 @@ impl McpTransport for StdioMcpTransport {
     fn list_tools(&self) -> BoxFuture<'_, Vec<McpToolSpec>> {
         Box::pin(async move {
             let result = self.request("tools/list", json!({})).await?;
-            let tools = result
-                .get("tools")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            Ok(tools
-                .into_iter()
-                .map(|tool| McpToolSpec {
-                    name: string_field(&tool, "name"),
-                    description: string_field(&tool, "description"),
-                    // MCP calls it `inputSchema`; map it onto our parameter schema.
-                    parameters_schema: tool
-                        .get("inputSchema")
-                        .cloned()
-                        .unwrap_or_else(|| json!({"type": "object"})),
-                })
-                .collect())
+            Ok(parse_tool_list(&result))
         })
     }
 
@@ -248,6 +232,128 @@ impl McpTransport for StdioMcpTransport {
                 .await
         })
     }
+}
+
+/// A real MCP transport over Streamable HTTP: each JSON-RPC message is POSTed to one
+/// endpoint, and the reply is read either as a plain `application/json` body or as an
+/// SSE (`text/event-stream`) `data:` frame. Like the stdio transport, it performs the
+/// `initialize` handshake on connect; capability still comes from the local catalog, and
+/// callers still pass through the egress scan and policy gate.
+pub struct HttpMcpTransport {
+    client: reqwest::Client,
+    url: String,
+    next_id: AtomicU64,
+}
+
+impl HttpMcpTransport {
+    /// Point at the server's MCP endpoint URL and complete the initialize handshake.
+    pub async fn connect(url: impl Into<String>) -> Result<Self> {
+        let transport = Self {
+            client: reqwest::Client::new(),
+            url: url.into(),
+            next_id: AtomicU64::new(1),
+        };
+        transport.initialize().await?;
+        Ok(transport)
+    }
+
+    async fn initialize(&self) -> Result<()> {
+        self.request(
+            "initialize",
+            json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "desktop-agent", "version": "0.1.0"}
+            }),
+        )
+        .await?;
+        // The `initialized` notification carries no id and expects no result body.
+        self.client
+            .post(&self.url)
+            .header("content-type", "application/json")
+            .json(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+            .send()
+            .await?;
+        Ok(())
+    }
+
+    async fn request(&self, method: &str, params: Value) -> Result<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let response = self
+            .client
+            .post(&self.url)
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .json(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            bail!("mcp http error: status {}", response.status());
+        }
+        let body = response.text().await?;
+        let message = parse_jsonrpc_body(&body)?;
+        if let Some(error) = message.get("error") {
+            bail!("mcp server error: {error}");
+        }
+        Ok(message.get("result").cloned().unwrap_or(Value::Null))
+    }
+}
+
+/// Extract a single JSON-RPC object from an HTTP body that is either plain JSON or an
+/// SSE stream whose `data:` lines carry the JSON. The last `data:` payload that parses as
+/// an object with an `id` is the response.
+fn parse_jsonrpc_body(body: &str) -> Result<Value> {
+    let trimmed = body.trim_start();
+    if trimmed.starts_with('{') {
+        return Ok(serde_json::from_str(trimmed)?);
+    }
+    let mut last: Option<Value> = None;
+    for line in body.lines() {
+        if let Some(data) = line.strip_prefix("data:") {
+            if let Ok(value) = serde_json::from_str::<Value>(data.trim()) {
+                last = Some(value);
+            }
+        }
+    }
+    last.ok_or_else(|| anyhow!("no JSON-RPC payload in MCP HTTP response"))
+}
+
+impl McpTransport for HttpMcpTransport {
+    fn list_tools(&self) -> BoxFuture<'_, Vec<McpToolSpec>> {
+        Box::pin(async move {
+            let result = self.request("tools/list", json!({})).await?;
+            Ok(parse_tool_list(&result))
+        })
+    }
+
+    fn call_tool<'a>(&'a self, name: &'a str, args: &'a Value) -> BoxFuture<'a, Value> {
+        Box::pin(async move {
+            self.request("tools/call", json!({"name": name, "arguments": args}))
+                .await
+        })
+    }
+}
+
+/// Map a `tools/list` result onto our tool specs. MCP names the input schema
+/// `inputSchema`; we surface it as the parameter schema.
+fn parse_tool_list(result: &Value) -> Vec<McpToolSpec> {
+    result
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|tools| {
+            tools
+                .iter()
+                .map(|tool| McpToolSpec {
+                    name: string_field(tool, "name"),
+                    description: string_field(tool, "description"),
+                    parameters_schema: tool
+                        .get("inputSchema")
+                        .cloned()
+                        .unwrap_or_else(|| json!({"type": "object"})),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn string_field(value: &Value, key: &str) -> String {
@@ -323,6 +429,21 @@ mod tests {
             .unwrap();
         assert_eq!(result["tool"], "get_forecast");
         assert_eq!(result["echo"]["city"], "Beijing");
+    }
+
+    #[test]
+    fn parses_a_plain_json_rpc_body() {
+        let body = r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#;
+        let message = parse_jsonrpc_body(body).unwrap();
+        assert_eq!(message["result"]["ok"], true);
+    }
+
+    #[test]
+    fn parses_an_sse_framed_json_rpc_body() {
+        let body =
+            "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n\n";
+        let message = parse_jsonrpc_body(body).unwrap();
+        assert_eq!(message["result"]["ok"], true);
     }
 
     #[tokio::test]

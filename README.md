@@ -61,6 +61,7 @@ compiled, plus capability packs enabled by cargo features:
 | Shell tool (approval-gated, risk-ranked, deadline + cwd confinement) | ✅ |
 | Composite executor (route fs/web/shell/n8n/MCP in one session) | ✅ |
 | MCP read-only tools (Phase A: capability from local catalog, gated) | ✅ |
+| MCP transports: real stdio JSON-RPC 2.0 + Streamable-HTTP (JSON & SSE) | ✅ |
 | Prompt fragment system (versioned, core fragments protected) | ✅ |
 | Skills (manifest checksum, tool-subset grants, gated at dispatch) | ✅ |
 | TOML configuration (endpoints/policy/MCP/search as config) | ✅ |
@@ -141,17 +142,12 @@ listed and read workspace files through the policy gate and answered correctly.
 
 ## Remaining work toward a shippable v1
 
-- **WPF UI**: the three-column workspace (history/queue, conversation/plan, approvals/
-  diff/status) consuming the `ServerEvent` stream and sending `ClientRequest`s over the
-  IPC transport. Not built in this environment (no .NET toolchain); the contract in
-  `agent-runtime::ipc` plus the `ipc_server::serve` loop is its complete interface.
+See [`ARCHITECTURE_STATUS.md` §5](ARCHITECTURE_STATUS.md) for the authoritative backlog.
+In short:
+
 - **Token streaming**: `ServerEvent::Token` is defined but not emitted — the model
   gateway returns whole turns. A streaming gateway slots into the existing serve loop.
-- **MCP transport**: a real `StdioMcpTransport` connects to an MCP server over
-  newline-delimited JSON-RPC 2.0 (initialize handshake, `tools/list`, `tools/call`);
-  an HTTP/SSE transport is the remaining variant. Side-effecting MCP tools work through
-  the approval path (catalogue them with a side-effect capability).
-- **DPAPI secret backend**: `SecretStore` is implemented for env/in-memory; the Windows
-  DPAPI/Credential Manager backend is the production store.
+- **Collaboration UI (Phase D)**: the delegation/cascade views, plus propagating live
+  cascade state changes to active session contexts.
 - **OS-level shell isolation**: the shell tool enforces a deadline and kill-on-timeout;
   process-group/job-object resource limits are a later hardening milestone.

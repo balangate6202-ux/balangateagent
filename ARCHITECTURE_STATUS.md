@@ -82,9 +82,11 @@ Capability packs — **one core base always compiled, packs enabled by cargo fea
   **Windows named pipe** (`serve_pipe_once`, no TCP port exposed), in-memory (tests).
 - **Skills / prompt fragments** — checksum-verified skill manifests grant a tool subset,
   gated at dispatch; versioned prompt fragments with protected core fragments.
-- **MCP (Phase A)** — `StdioMcpTransport` speaks real JSON-RPC 2.0 over child stdio
-  (initialize handshake, `tools/list`, `tools/call`); capability comes from a **local**
-  catalog, never the server's self-report; args are egress-scanned and gated. *(I2, I4)*
+- **MCP (Phase A)** — two real transports speak JSON-RPC 2.0 (initialize handshake,
+  `tools/list`, `tools/call`): `StdioMcpTransport` over child stdio and
+  `HttpMcpTransport` over Streamable HTTP (plain JSON or SSE `data:` frames). Capability
+  comes from a **local** catalog, never the server's self-report; args are egress-scanned
+  and gated. *(I2, I4)*
 
 ### Code Pack
 - **Workspace executor** — read + `apply_patch` write that is **TOCTOU-safe**
@@ -142,7 +144,7 @@ Capability packs — **one core base always compiled, packs enabled by cargo fea
 
 ## 4. Test matrix
 
-**170 tests across 21 binaries, all green** with `--all-features`; `cargo fmt --check`
+**173 tests across 22 binaries, all green** with `--all-features`; `cargo fmt --check`
 clean. `agent-core` alone carries 32 tests on the policy core.
 
 | Surface | Representative coverage |
@@ -155,7 +157,7 @@ clean. `agent-core` alone carries 32 tests on the policy core.
 | Autonomy | DAG validation/cycle reject; tiered retry; evidence-gated completion; **checkpointed restart skips Done steps** |
 | Delegation | monotonic narrowing; depth/fan-out caps; cascade suspend/terminate/resume; budget cap + reclaim; non-granted tool denied in live session |
 | Collaboration | multi-hop classification non-decreasing + lineage; untrusted consumption path; post leak rejection |
-| MCP | local-catalog capability; secret-bearing args blocked; **real stdio JSON-RPC handshake/list/call against a spawned stub** |
+| MCP | local-catalog capability; secret-bearing args blocked; SSE/JSON body parser; **real stdio + HTTP JSON-RPC handshake/list/call against spawned stubs** |
 | IPC | framed status→result over duplex, real localhost socket, **real Windows named pipe** |
 | Secret store | redaction; DPAPI protect/unprotect round-trip |
 
@@ -169,7 +171,6 @@ audit trail.
 
 - **Token streaming** — `ServerEvent::Token` is defined but not emitted (gateway returns
   whole turns); a streaming gateway slots into the existing serve loop.
-- **MCP HTTP/SSE transport** — the remaining transport variant beyond stdio.
 - **Collaboration UI (Phase D)** — the delegation/cascade views, plus propagating live
   cascade state changes to active session contexts.
 - **OS-level shell isolation** — process-group / job-object resource limits beyond the

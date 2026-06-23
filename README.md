@@ -29,7 +29,7 @@ compiled, plus capability packs enabled by cargo features:
 | Core base | always | model gateway, dispatch/policy gate, agent session, composite executor, prompt fragments, skills, MCP, egress guard, routing, IPC, config |
 | Code Pack | `code-pack` (default) | `executor` (read + TOCTOU-safe `apply_patch`), `shell`, `git_changeset` |
 | Desktop & Office Pack | `desktop-office-pack` | `search` (web), `n8n_executor` |
-| Autonomy Pack | `autonomy-pack` | `autonomy` — task decomposition (validated DAG + tiered retry); checkpoint/anti-replay is in the base |
+| Autonomy Pack | `autonomy-pack` | `autonomy` — task decomposition (validated DAG + tiered retry + per-step checkpoint); checkpoint/anti-replay is in the base |
 | Collaboration Pack | `collaboration-pack` | `delegation` (grant algebra + cascade + runtime gate) + `collaboration` (untrusted messages, work-circle posts) |
 
 `cargo build -p agent-runtime --no-default-features` compiles the base alone; the
@@ -52,6 +52,7 @@ compiled, plus capability packs enabled by cargo features:
 | L0–L3 ladder: L1 read / L2 local-write preview / L3 external·escalation | ✅ |
 | Secret-store indirection + Windows DPAPI backend | ✅ |
 | Checkpoint persistence + restart anti-replay (executed-call set) | ✅ |
+| Per-step plan checkpoint (`run_checkpointed`); restart resumes, skips done steps | ✅ |
 | Git change-set (base revision, diff, discard, compare) | ✅ |
 | Web search tool (Tavily + fallback, egress-scanned, citations) | ✅ |
 | Shell tool (approval-gated, risk-ranked, deadline + cwd confinement) | ✅ |

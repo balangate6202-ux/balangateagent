@@ -214,12 +214,29 @@ impl TaskPlan {
 
     /// Drive the plan to a terminal state: run each runnable step through `runner`,
     /// advancing on evidence-backed completion, retrying (tiered) on failure or
-    /// unverified completion, and pausing the whole plan when a step needs approval. A
-    /// caller checkpoints the plan between steps for restart safety.
+    /// unverified completion, and pausing the whole plan when a step needs approval.
     pub async fn run<R: StepRunner>(
         &mut self,
         runner: &mut R,
     ) -> Result<PlanResult, DecompositionError> {
+        self.run_checkpointed(runner, &mut |_| {}).await
+    }
+
+    /// Like `run`, but persists the plan via `checkpoint` after every step transition,
+    /// so a crash leaves a durable record. On restart, deserialize the plan and call
+    /// `run` again — already-Done steps are skipped (`next_runnable` returns only Pending
+    /// steps), so the plan resumes where it stopped without repeating completed steps.
+    /// Combined with the session's executed-call anti-replay, side effects inside a step
+    /// are not replayed either.
+    pub async fn run_checkpointed<R, C>(
+        &mut self,
+        runner: &mut R,
+        checkpoint: &mut C,
+    ) -> Result<PlanResult, DecompositionError>
+    where
+        R: StepRunner,
+        C: FnMut(&TaskPlan),
+    {
         while let Some(id) = self.next_runnable() {
             self.start(&id)?;
             let step = self.step(&id).cloned().expect("a runnable step exists");
@@ -231,12 +248,18 @@ impl TaskPlan {
                 // failure: retry while the attempt budget remains, else fail the plan.
                 StepOutcome::Completed { .. } | StepOutcome::Failed { .. } => {
                     if matches!(self.fail(&id)?, StepProgress::Exhausted) {
+                        checkpoint(self);
                         return Ok(PlanResult::Failed { step: id });
                     }
                 }
-                StepOutcome::Paused => return Ok(PlanResult::Paused { step: id }),
+                StepOutcome::Paused => {
+                    checkpoint(self);
+                    return Ok(PlanResult::Paused { step: id });
+                }
             }
+            checkpoint(self);
         }
+        checkpoint(self);
         Ok(PlanResult::Completed)
     }
 }
@@ -520,6 +543,58 @@ mod tests {
             p.run(&mut runner).await.unwrap(),
             PlanResult::Failed { step: "s".into() }
         );
+    }
+
+    /// A runner that records which step ids it was asked to run; always completes with
+    /// evidence.
+    #[derive(Default)]
+    struct RecordingRunner {
+        ran: Vec<String>,
+    }
+    impl StepRunner for RecordingRunner {
+        fn run(
+            &mut self,
+            step: &PlanStep,
+        ) -> impl std::future::Future<Output = StepOutcome> + Send {
+            self.ran.push(step.id.clone());
+            std::future::ready(StepOutcome::Completed {
+                evidence: evidence(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn checkpointed_run_resumes_without_repeating_completed_steps() {
+        let mut p = TaskPlan::new(
+            "t",
+            vec![
+                PlanStep::new("a", "first", 1, vec![]),
+                PlanStep::new("b", "second", 1, vec!["a".into()]),
+            ],
+        )
+        .unwrap();
+
+        // First run: capture a checkpoint snapshot after every step transition.
+        let mut snapshots: Vec<String> = Vec::new();
+        let mut runner1 = RecordingRunner::default();
+        p.run_checkpointed(&mut runner1, &mut |plan| {
+            snapshots.push(plan.to_json().unwrap())
+        })
+        .await
+        .unwrap();
+        assert_eq!(runner1.ran, vec!["a".to_string(), "b".to_string()]);
+
+        // The first snapshot is the state after step "a" resolved: a Done, b Pending.
+        let after_a = TaskPlan::from_json(&snapshots[0]).unwrap();
+        assert_eq!(after_a.steps[0].status, StepStatus::Done);
+        assert_eq!(after_a.steps[1].status, StepStatus::Pending);
+
+        // "Restart" from that snapshot and run again: only "b" should run.
+        let mut restored = after_a;
+        let mut runner2 = RecordingRunner::default();
+        restored.run(&mut runner2).await.unwrap();
+        assert_eq!(runner2.ran, vec!["b".to_string()]);
+        assert!(restored.is_complete());
     }
 
     #[tokio::test]

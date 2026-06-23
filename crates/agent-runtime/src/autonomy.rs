@@ -2,7 +2,9 @@
 //! this module is the kernel-side plan it produces — a validated DAG of steps that the
 //! runtime advances with checkpoints between steps and tiered failure retry (a per-step
 //! attempt cap, the "修复次数上限"). The plan is serializable so it persists alongside the
-//! session checkpoint; wiring each step to a real sub-task run is a further integration.
+//! session checkpoint. `TaskPlan::run` drives the plan end to end through a `StepRunner`;
+//! `SessionStepRunner` runs each step as a real agent sub-task session and completes it
+//! on the session's own execution evidence (never on the model's word).
 
 use serde::{Deserialize, Serialize};
 
@@ -209,6 +211,95 @@ impl TaskPlan {
     pub fn from_json(json: &str) -> serde_json::Result<Self> {
         serde_json::from_str(json)
     }
+
+    /// Drive the plan to a terminal state: run each runnable step through `runner`,
+    /// advancing on evidence-backed completion, retrying (tiered) on failure or
+    /// unverified completion, and pausing the whole plan when a step needs approval. A
+    /// caller checkpoints the plan between steps for restart safety.
+    pub async fn run<R: StepRunner>(
+        &mut self,
+        runner: &mut R,
+    ) -> Result<PlanResult, DecompositionError> {
+        while let Some(id) = self.next_runnable() {
+            self.start(&id)?;
+            let step = self.step(&id).cloned().expect("a runnable step exists");
+            match runner.run(&step).await {
+                StepOutcome::Completed { evidence } if !evidence.executed_actions.is_empty() => {
+                    self.complete(&id, evidence)?;
+                }
+                // A failure, or a completion with no objective evidence, is a step
+                // failure: retry while the attempt budget remains, else fail the plan.
+                StepOutcome::Completed { .. } | StepOutcome::Failed { .. } => {
+                    if matches!(self.fail(&id)?, StepProgress::Exhausted) {
+                        return Ok(PlanResult::Failed { step: id });
+                    }
+                }
+                StepOutcome::Paused => return Ok(PlanResult::Paused { step: id }),
+            }
+        }
+        Ok(PlanResult::Completed)
+    }
+}
+
+/// The result of running one plan step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StepOutcome {
+    Completed { evidence: StepEvidence },
+    Failed { reason: String },
+    Paused,
+}
+
+/// The terminal state of a plan run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlanResult {
+    Completed,
+    Failed { step: String },
+    Paused { step: String },
+}
+
+/// Runs a single plan step (typically as one sub-task session).
+pub trait StepRunner {
+    fn run(&mut self, step: &PlanStep) -> impl std::future::Future<Output = StepOutcome> + Send;
+}
+
+/// A `StepRunner` that runs each step as a fresh agent sub-task session built by a
+/// factory. The step's completion evidence comes from the session's own audit.
+pub struct SessionStepRunner<F> {
+    make_session: F,
+}
+
+impl<F> SessionStepRunner<F> {
+    pub fn new(make_session: F) -> Self {
+        Self { make_session }
+    }
+}
+
+impl<F, M, E> StepRunner for SessionStepRunner<F>
+where
+    F: FnMut(&str) -> crate::agent::AgentSession<M, E> + Send,
+    M: crate::model::Model + Send,
+    E: crate::dispatch::ToolExecutor + Send + Sync,
+{
+    fn run(&mut self, step: &PlanStep) -> impl std::future::Future<Output = StepOutcome> + Send {
+        let task = step.description.clone();
+        let mut session = (self.make_session)(&task);
+        async move {
+            match session.start(&task).await {
+                Ok(outcome) => match &outcome {
+                    crate::agent::AgentOutcome::Responded { .. } => StepOutcome::Completed {
+                        evidence: StepEvidence::from(&outcome.completion_evidence()),
+                    },
+                    crate::agent::AgentOutcome::AwaitingApproval { .. } => StepOutcome::Paused,
+                    crate::agent::AgentOutcome::Failed { reason, .. } => StepOutcome::Failed {
+                        reason: reason.clone(),
+                    },
+                },
+                Err(error) => StepOutcome::Failed {
+                    reason: error.to_string(),
+                },
+            }
+        }
+    }
 }
 
 /// Kahn's algorithm: returns true if the dependency graph has a cycle.
@@ -350,6 +441,100 @@ mod tests {
             TaskPlan::new("t", Vec::new()),
             Err(DecompositionError::Empty)
         );
+    }
+
+    /// A scripted runner that replays a fixed queue of step outcomes.
+    struct QueueRunner {
+        outcomes: std::collections::VecDeque<StepOutcome>,
+    }
+    impl StepRunner for QueueRunner {
+        fn run(
+            &mut self,
+            _step: &PlanStep,
+        ) -> impl std::future::Future<Output = StepOutcome> + Send {
+            let out = self.outcomes.pop_front().unwrap_or(StepOutcome::Failed {
+                reason: "no scripted outcome".into(),
+            });
+            std::future::ready(out)
+        }
+    }
+
+    #[tokio::test]
+    async fn run_drives_a_plan_to_completion() {
+        let mut p = plan();
+        let mut runner = QueueRunner {
+            outcomes: vec![
+                StepOutcome::Completed {
+                    evidence: evidence(),
+                },
+                StepOutcome::Completed {
+                    evidence: evidence(),
+                },
+                StepOutcome::Completed {
+                    evidence: evidence(),
+                },
+            ]
+            .into(),
+        };
+        assert_eq!(p.run(&mut runner).await.unwrap(), PlanResult::Completed);
+        assert!(p.is_complete());
+    }
+
+    #[tokio::test]
+    async fn run_retries_then_fails_the_plan() {
+        let mut p = TaskPlan::new("t", vec![PlanStep::new("s", "do", 2, vec![])]).unwrap();
+        let mut runner = QueueRunner {
+            outcomes: vec![
+                StepOutcome::Failed {
+                    reason: "boom".into(),
+                },
+                StepOutcome::Failed {
+                    reason: "boom".into(),
+                },
+            ]
+            .into(),
+        };
+        assert_eq!(
+            p.run(&mut runner).await.unwrap(),
+            PlanResult::Failed { step: "s".into() }
+        );
+        assert!(p.is_failed());
+    }
+
+    #[tokio::test]
+    async fn run_treats_unverified_completion_as_failure() {
+        let mut p = TaskPlan::new("t", vec![PlanStep::new("s", "do", 2, vec![])]).unwrap();
+        let mut runner = QueueRunner {
+            outcomes: vec![
+                StepOutcome::Completed {
+                    evidence: StepEvidence::default(),
+                },
+                StepOutcome::Completed {
+                    evidence: StepEvidence::default(),
+                },
+            ]
+            .into(),
+        };
+        // empty-evidence completion -> retried -> exhausted -> plan fails
+        assert_eq!(
+            p.run(&mut runner).await.unwrap(),
+            PlanResult::Failed { step: "s".into() }
+        );
+    }
+
+    #[tokio::test]
+    async fn run_pauses_the_plan_when_a_step_needs_approval() {
+        let mut p = plan();
+        let mut runner = QueueRunner {
+            outcomes: vec![StepOutcome::Paused].into(),
+        };
+        assert_eq!(
+            p.run(&mut runner).await.unwrap(),
+            PlanResult::Paused {
+                step: "locate".into()
+            }
+        );
+        assert!(!p.is_complete());
     }
 
     #[test]

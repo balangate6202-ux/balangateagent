@@ -92,7 +92,8 @@ pub use search::{
 // --- Autonomy Pack re-exports ---
 #[cfg(feature = "autonomy-pack")]
 pub use autonomy::{
-    DecompositionError, PlanStep, StepEvidence, StepProgress, StepStatus, TaskPlan,
+    DecompositionError, PlanResult, PlanStep, SessionStepRunner, StepEvidence, StepOutcome,
+    StepProgress, StepRunner, StepStatus, TaskPlan,
 };
 
 // --- Collaboration Pack re-exports ---

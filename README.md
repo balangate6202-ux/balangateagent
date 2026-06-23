@@ -6,6 +6,9 @@ it can touch the filesystem, the network, or a workflow. Cloud models and n8n
 workflows are opt-in and approval-gated. The design favours a small, auditable Rust
 core with a thin UI on top.
 
+For the whole-system view — the security invariants, the per-pack security properties,
+and the full test matrix — see [`ARCHITECTURE_STATUS.md`](ARCHITECTURE_STATUS.md).
+
 ## Workspace layout
 
 ```

@@ -2,8 +2,9 @@
 //! `ClientRequest` frames from a byte stream and writes `ServerEvent` frames back:
 //! one `ToolStatus` per gate decision, an `ApprovalRequest` when the session pauses,
 //! and a terminal `Result`/`Error`/`Cancelled`. The transport is any async byte
-//! stream, so the same loop serves a localhost socket (via `serve_tcp_once`) or an
-//! in-memory pipe in tests; binding a named pipe later only swaps the stream type.
+//! stream, so the same loop serves a localhost socket (via `serve_tcp_once`), a Windows
+//! named pipe (via `serve_pipe_once`), or an in-memory pipe in tests — binding a
+//! transport only swaps the stream type, never the gate logic.
 //!
 //! Token streaming is not yet emitted because the model gateway returns whole turns;
 //! when a streaming gateway lands, `ServerEvent::Token` slots into this same loop.
@@ -70,6 +71,31 @@ where
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let (stream, _peer) = listener.accept().await?;
     let (reader, writer) = stream.into_split();
+    serve(reader, writer, make_session()).await
+}
+
+/// Bind a Windows named pipe, wait for exactly one client to connect, and serve a
+/// session over it. The same stream-generic `serve` loop drives it; a named pipe is a
+/// local-only kernel object (no TCP port exposed), so it is the hardened transport for
+/// a UI/host on the same machine. `pipe_name` is a full pipe path, e.g.
+/// `\\.\pipe\desktop-agent`.
+#[cfg(windows)]
+pub async fn serve_pipe_once<M, E>(
+    pipe_name: &str,
+    make_session: impl FnOnce() -> AgentSession<M, E>,
+) -> Result<()>
+where
+    M: Model,
+    E: ToolExecutor,
+{
+    use tokio::net::windows::named_pipe::ServerOptions;
+    // `first_pipe_instance` fails if another process already owns this name, so the
+    // server cannot be silently shadowed by a squatting pipe of the same name.
+    let server = ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(pipe_name)?;
+    server.connect().await?;
+    let (reader, writer) = tokio::io::split(server);
     serve(reader, writer, make_session()).await
 }
 

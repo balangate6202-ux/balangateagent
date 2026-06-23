@@ -63,6 +63,8 @@ pub use dispatch::{Dispatch, ToolExecutor, ToolRegistry, ToolSpec, dispatch_tool
 pub use egress_guard::{EgressDecision, SecretFinding, screen as screen_egress};
 pub use injection_guard::{InjectionFinding, frame_untrusted, scan_injection};
 pub use ipc::{ClientRequest, FrameDecoder, ServerEvent, encode};
+#[cfg(windows)]
+pub use ipc_server::serve_pipe_once;
 pub use ipc_server::{serve, serve_tcp_once};
 pub use mcp::{
     McpCapabilityCatalog, McpExecutor, McpToolSpec, McpTransport, StdioMcpTransport,

@@ -65,6 +65,7 @@ compiled, plus capability packs enabled by cargo features:
 | n8n workflow client (contract-validated, transport-abstracted) | ✅ |
 | IPC protocol + length-delimited JSON codec | ✅ |
 | IPC transport binding (localhost socket + generic streams) | ✅ |
+| Windows named-pipe transport (`serve_pipe_once`, no TCP port exposed) | ✅ |
 | Async `ToolExecutor`; n8n as a policy-gated async tool | ✅ |
 | Tauri desktop UI (three-column; in-process commands/events) | ✅ builds & launches |
 
@@ -147,8 +148,6 @@ listed and read workspace files through the policy gate and answered correctly.
   newline-delimited JSON-RPC 2.0 (initialize handshake, `tools/list`, `tools/call`);
   an HTTP/SSE transport is the remaining variant. Side-effecting MCP tools work through
   the approval path (catalogue them with a side-effect capability).
-- **named-pipe transport**: `serve` is stream-generic; a Windows named-pipe binding can
-  be added alongside `serve_tcp_once` as a hardening option.
 - **DPAPI secret backend**: `SecretStore` is implemented for env/in-memory; the Windows
   DPAPI/Credential Manager backend is the production store.
 - **OS-level shell isolation**: the shell tool enforces a deadline and kill-on-timeout;

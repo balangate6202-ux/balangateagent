@@ -196,3 +196,45 @@ async fn serves_over_a_real_localhost_socket() {
     ));
     server.await.unwrap().unwrap();
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn serves_over_a_real_named_pipe() {
+    use agent_runtime::serve_pipe_once;
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    // A unique pipe name per test run so concurrent runs don't collide.
+    let pipe_name = format!(r"\\.\pipe\desktop-agent-test-{}", std::process::id());
+    let server_name = pipe_name.clone();
+    let server = tokio::spawn(async move {
+        serve_pipe_once(&server_name, || {
+            let model = ScriptedModel::new(vec![
+                AssistantTurn::tool_call("c1", "search_text", r#"{"needle":"x"}"#),
+                AssistantTurn::message("done over pipe"),
+            ]);
+            AgentSession::new(model, registry(), OkExecutor)
+        })
+        .await
+    });
+
+    // Connect, retrying until the server has created the pipe instance.
+    let client = loop {
+        match ClientOptions::new().open(&pipe_name) {
+            Ok(client) => break client,
+            Err(_) => tokio::task::yield_now().await,
+        }
+    };
+    let (mut reader, mut writer) = tokio::io::split(client);
+    writer
+        .write_all(&encode(&ClientRequest::StartTask { task: "go".into() }).unwrap())
+        .await
+        .unwrap();
+
+    let events = collect_events(&mut reader, 2).await;
+    assert!(matches!(&events[0], ServerEvent::ToolStatus { .. }));
+    assert!(matches!(
+        &events[1],
+        ServerEvent::Result { response, .. } if response == "done over pipe"
+    ));
+    server.await.unwrap().unwrap();
+}

@@ -1,9 +1,13 @@
 # desktop-agent — Architecture & Implementation Status
 
 A snapshot of what the local-first desktop code agent is, what is built, and what
-remains. Authoritative as of commit `b23cc73`. The README is the day-to-day entry
+remains. Authoritative as of commit `447b859`. The README is the day-to-day entry
 point; this document is the whole-system view: the security model, the crate/feature
 map, the per-pack security property each module enforces, and the test matrix.
+
+> **State: the backend is feature-complete.** Every capability pack and the security
+> base are implemented, security-property-tested, and green. The only remaining item is
+> the Phase D collaboration *UI* (§5) — its backend (live cascade propagation) is done.
 
 > One sentence: **the model is only a planner with no execution rights; a small Rust
 > security kernel adjudicates every file, process, network, and workflow action, fails
@@ -42,7 +46,7 @@ crates/
 │                  risk-based tool policy, model routing, task state machine   (~440 LOC)
 ├─ secret-store    SecretRef / SecretString indirection + Windows DPAPI backend (~350 LOC)
 ├─ n8n-client      workflow trigger/status client, versioned local contracts   (~330 LOC)
-├─ agent-runtime   the runtime kernel + capability packs (feature-gated)       (~6200 LOC)
+├─ agent-runtime   the runtime kernel + capability packs (feature-gated)       (~7000 LOC)
 ├─ agent-host      headless host: config → tools → IPC socket                  (~150 LOC)
 └─ agent-ui        Tauri desktop shell (excluded from workspace; build on demand) (~220 LOC)
 ```
@@ -55,7 +59,7 @@ Capability packs — **one core base always compiled, packs enabled by cargo fea
 | Code Pack | `code-pack` (default) | `executor` (read + TOCTOU-safe `apply_patch`), `shell`, `git_changeset` |
 | Desktop & Office | `desktop-office-pack` | `search` (web), `n8n_executor` (pulls in `n8n-client`) |
 | Autonomy | `autonomy-pack` | `autonomy` — validated DAG + tiered retry + per-step checkpoint |
-| Collaboration | `collaboration-pack` | `delegation` (grant algebra + cascade + runtime gate) + `collaboration` (untrusted messages, work-circle posts) |
+| Collaboration | `collaboration-pack` | `delegation` (grant algebra + cascade + runtime gate + live status propagation) + `collaboration` (untrusted messages, work-circle posts) |
 
 `cargo build -p agent-runtime --no-default-features` compiles the base alone.
 
@@ -191,10 +195,36 @@ audit trail.
 
 ---
 
-## 6. Provenance
+## 6. Verify
+
+```sh
+cargo test                          # base + Code Pack (default features)
+cargo test --all-features           # every pack — 181 tests, 22 binaries, all green
+cargo fmt --check                   # formatting gate (clean)
+cargo build -p agent-runtime --no-default-features   # the security base alone
+cargo run -p agent-runtime --example live_smoke      # full stack vs a local model on :1234
+```
+
+Every capability is backed by a test that asserts its **security property**, not just its
+happy path: a denied call never reaches an executor, a restored side effect never re-runs,
+a suspended grant denies the next call, a timed-out shell leaves no surviving grandchild.
+
+## 7. Provenance
 
 Built against `docs/superpowers/specs/2026-06-20-local-rust-code-agent-design.md` (+ the
 MCP/skills and multi-agent-collaboration specs). The crate layout is coarser than the
 spec (transport lives in `agent-runtime`, not a separate `agent-api`); `secret-store` is
 split out per the spec. Patterns were studied from superpowers (verification discipline →
 evidence-per-step), AutoGPT, and Dify — **experience and patterns only, no code reuse**.
+
+The final hardening pass that completed the backend (newest first):
+
+| Commit | Milestone |
+| --- | --- |
+| `447b859` | Live delegation cascade propagation to in-flight sessions |
+| `82d5110` | Shell process-tree kill on timeout (Windows Job Object) |
+| `8d60526` | Token streaming end-to-end (gateway SSE → `Token` events) |
+| `770e0c9` | MCP Streamable-HTTP transport (JSON + SSE) |
+| `b23cc73` | Windows named-pipe IPC transport |
+| `33f962a` | Per-step plan checkpoint (restart-safe autonomy) |
+| `3c38707` | Real stdio MCP transport (JSON-RPC 2.0) |

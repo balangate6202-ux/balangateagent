@@ -80,6 +80,10 @@ Capability packs — **one core base always compiled, packs enabled by cargo fea
 - **IPC** — length-delimited JSON `ClientRequest`/`ServerEvent` frames over a
   stream-generic `serve` loop. Transports: **localhost socket** (`serve_tcp_once`),
   **Windows named pipe** (`serve_pipe_once`, no TCP port exposed), in-memory (tests).
+- **Token streaming** — the model gateway streams assistant text (real server-side SSE
+  in the network adapters; chunked for the scripted model) into a `TokenSink`; the serve
+  loop forwards each fragment as a `ServerEvent::Token` while the turn is still running,
+  ahead of the terminal `Result`.
 - **Skills / prompt fragments** — checksum-verified skill manifests grant a tool subset,
   gated at dispatch; versioned prompt fragments with protected core fragments.
 - **MCP (Phase A)** — two real transports speak JSON-RPC 2.0 (initialize handshake,
@@ -144,7 +148,7 @@ Capability packs — **one core base always compiled, packs enabled by cargo fea
 
 ## 4. Test matrix
 
-**173 tests across 22 binaries, all green** with `--all-features`; `cargo fmt --check`
+**177 tests across 22 binaries, all green** with `--all-features`; `cargo fmt --check`
 clean. `agent-core` alone carries 32 tests on the policy core.
 
 | Surface | Representative coverage |
@@ -159,6 +163,7 @@ clean. `agent-core` alone carries 32 tests on the policy core.
 | Collaboration | multi-hop classification non-decreasing + lineage; untrusted consumption path; post leak rejection |
 | MCP | local-catalog capability; secret-bearing args blocked; SSE/JSON body parser; **real stdio + HTTP JSON-RPC handshake/list/call against spawned stubs** |
 | IPC | framed status→result over duplex, real localhost socket, **real Windows named pipe** |
+| Streaming | SSE delta accumulator (content + tool-call reassembly); **final answer streamed as `Token` events before `Result`** end-to-end through serve |
 | Secret store | redaction; DPAPI protect/unprotect round-trip |
 
 End-to-end: `examples/live_smoke.rs` runs the full stack against a live Qwen server — the
@@ -169,14 +174,10 @@ audit trail.
 
 ## 5. Remaining work toward a shippable v1
 
-- **Token streaming** — `ServerEvent::Token` is defined but not emitted (gateway returns
-  whole turns); a streaming gateway slots into the existing serve loop.
 - **Collaboration UI (Phase D)** — the delegation/cascade views, plus propagating live
   cascade state changes to active session contexts.
 - **OS-level shell isolation** — process-group / job-object resource limits beyond the
   current deadline + kill-on-timeout.
-- **Capacity / robustness** — the v1 strategy numbers and DSR-style checks are not part
-  of this agent; this list is the agent's own hardening backlog.
 
 ---
 

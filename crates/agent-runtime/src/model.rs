@@ -114,12 +114,148 @@ impl AssistantTurn {
     }
 }
 
+/// A sink for streamed assistant tokens. Cheap to clone and `Send + Sync`, so it moves
+/// freely into a model's async body. A sink with no channel (`TokenSink::none()`) drops
+/// every token, so non-streaming callers pay nothing.
+#[derive(Clone, Default)]
+pub struct TokenSink(Option<tokio::sync::mpsc::UnboundedSender<String>>);
+
+impl TokenSink {
+    /// A sink that discards tokens (the default for callers that do not stream).
+    pub fn none() -> Self {
+        Self(None)
+    }
+
+    /// A live sink and the receiver that drains its tokens.
+    pub fn channel() -> (Self, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (Self(Some(tx)), rx)
+    }
+
+    /// Emit one token fragment. A closed or absent channel silently drops it — token
+    /// streaming is best-effort UX, never a correctness path.
+    pub fn emit(&self, token: &str) {
+        if let Some(tx) = &self.0 {
+            let _ = tx.send(token.to_owned());
+        }
+    }
+}
+
 pub trait Model {
     fn complete(
         &mut self,
         messages: &[ChatMessage],
         tools: &Value,
     ) -> impl std::future::Future<Output = Result<AssistantTurn>> + Send;
+
+    /// Like `complete`, but emits the assistant's text to `sink` as it is produced. The
+    /// network adapters stream server-side (SSE); a non-streaming model can fulfil this by
+    /// chunking its finished content (see `emit_chunked`). The returned turn is identical
+    /// to `complete`'s.
+    fn complete_streaming(
+        &mut self,
+        messages: &[ChatMessage],
+        tools: &Value,
+        sink: TokenSink,
+    ) -> impl std::future::Future<Output = Result<AssistantTurn>> + Send;
+}
+
+/// Emit a finished text body to `sink` as a sequence of whitespace-aligned token
+/// fragments whose concatenation is exactly the input — for models that produce a whole
+/// turn rather than a server-side token stream.
+pub(crate) fn emit_chunked(content: &str, sink: &TokenSink) {
+    for token in content.split_inclusive(' ') {
+        sink.emit(token);
+    }
+}
+
+/// Accumulates an OpenAI streaming chat completion from its `delta` chunks: content
+/// fragments are appended (and emitted to the sink as they arrive), and tool-call
+/// fragments are reassembled by index into whole `WireToolCall`s.
+#[derive(Default)]
+struct StreamAccumulator {
+    content: String,
+    tool_calls: Vec<WireToolCall>,
+}
+
+impl StreamAccumulator {
+    fn apply(&mut self, delta: &Value, sink: &TokenSink) {
+        if let Some(text) = delta.get("content").and_then(Value::as_str)
+            && !text.is_empty()
+        {
+            self.content.push_str(text);
+            sink.emit(text);
+        }
+        let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) else {
+            return;
+        };
+        for call in calls {
+            let index = call.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+            while self.tool_calls.len() <= index {
+                self.tool_calls.push(WireToolCall {
+                    id: String::new(),
+                    kind: "function".into(),
+                    function: WireFunction {
+                        name: String::new(),
+                        arguments: String::new(),
+                    },
+                });
+            }
+            let slot = &mut self.tool_calls[index];
+            if let Some(id) = call.get("id").and_then(Value::as_str)
+                && !id.is_empty()
+            {
+                slot.id = id.to_owned();
+            }
+            if let Some(function) = call.get("function") {
+                if let Some(name) = function.get("name").and_then(Value::as_str) {
+                    slot.function.name.push_str(name);
+                }
+                if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
+                    slot.function.arguments.push_str(arguments);
+                }
+            }
+        }
+    }
+
+    fn into_turn(self) -> Result<AssistantTurn> {
+        let content = (!self.content.is_empty()).then_some(self.content);
+        if content.is_none() && self.tool_calls.is_empty() {
+            return Err(anyhow!("model stream had neither content nor tool calls"));
+        }
+        Ok(AssistantTurn {
+            content,
+            tool_calls: self.tool_calls,
+        })
+    }
+}
+
+/// Drive an OpenAI-compatible SSE `chat/completions` stream to completion: read the
+/// response body incrementally, parse each `data:` line as a delta, and accumulate.
+async fn stream_completion(response: reqwest::Response, sink: &TokenSink) -> Result<AssistantTurn> {
+    let mut response = response;
+    let mut accumulator = StreamAccumulator::default();
+    let mut buffer: Vec<u8> = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        buffer.extend_from_slice(&chunk);
+        while let Some(newline) = buffer.iter().position(|&byte| byte == b'\n') {
+            let line: Vec<u8> = buffer.drain(..=newline).collect();
+            let line = String::from_utf8_lossy(&line[..line.len() - 1]);
+            let Some(data) = line.trim().strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data.is_empty() || data == "[DONE]" {
+                continue;
+            }
+            if let Ok(event) = serde_json::from_str::<Value>(data)
+                && let Some(delta) = event.pointer("/choices/0/delta")
+            {
+                accumulator.apply(delta, sink);
+            }
+        }
+    }
+    accumulator.into_turn()
 }
 
 /// A deterministic model that replays scripted turns, for tests and offline replay.
@@ -146,6 +282,24 @@ impl Model for ScriptedModel {
                 .pop_front()
                 .ok_or_else(|| anyhow!("scripted model has no remaining replies")),
         )
+    }
+
+    fn complete_streaming(
+        &mut self,
+        _messages: &[ChatMessage],
+        _tools: &Value,
+        sink: TokenSink,
+    ) -> impl std::future::Future<Output = Result<AssistantTurn>> + Send {
+        // Pop before the async block so the future owns the reply (no `&mut self`
+        // captured) and is therefore unconditionally `Send`.
+        let reply = self.replies.pop_front();
+        async move {
+            let turn = reply.ok_or_else(|| anyhow!("scripted model has no remaining replies"))?;
+            if let Some(content) = &turn.content {
+                emit_chunked(content, &sink);
+            }
+            Ok(turn)
+        }
     }
 }
 
@@ -238,6 +392,40 @@ impl Model for LlamaProvider {
             assistant_turn_from_response(&response)
         }
     }
+
+    fn complete_streaming(
+        &mut self,
+        messages: &[ChatMessage],
+        tools: &Value,
+        sink: TokenSink,
+    ) -> impl std::future::Future<Output = Result<AssistantTurn>> + Send {
+        let endpoint = self.endpoint.clone();
+        let model = self.model.clone();
+        let client = self.client.clone();
+        let temperature = self.temperature;
+        let messages = messages.to_vec();
+        let tools = tools.clone();
+        async move {
+            let response = client
+                .post(format!("{endpoint}/v1/chat/completions"))
+                .json(&serde_json::json!({
+                    "model": model,
+                    "messages": messages,
+                    "temperature": temperature,
+                    "stream": true,
+                    "tools": tools,
+                    "tool_choice": "auto",
+                }))
+                .send()
+                .await?;
+            if !response.status().is_success() {
+                let status = response.status();
+                let body = response.text().await?;
+                return Err(anyhow!("model endpoint returned HTTP {status}: {body}"));
+            }
+            stream_completion(response, &sink).await
+        }
+    }
 }
 
 /// Adapter for a cloud OpenAI-compatible endpoint. Same wire protocol as the local
@@ -306,11 +494,47 @@ impl Model for CloudProvider {
             assistant_turn_from_response(&response)
         }
     }
+
+    fn complete_streaming(
+        &mut self,
+        messages: &[ChatMessage],
+        tools: &Value,
+        sink: TokenSink,
+    ) -> impl std::future::Future<Output = Result<AssistantTurn>> + Send {
+        let endpoint = self.endpoint.clone();
+        let model = self.model.clone();
+        let client = self.client.clone();
+        let api_key = self.api_key.clone();
+        let temperature = self.temperature;
+        let messages = messages.to_vec();
+        let tools = tools.clone();
+        async move {
+            let response = client
+                .post(format!("{endpoint}/v1/chat/completions"))
+                .bearer_auth(api_key.expose())
+                .json(&serde_json::json!({
+                    "model": model,
+                    "messages": messages,
+                    "temperature": temperature,
+                    "stream": true,
+                    "tools": tools,
+                    "tool_choice": "auto",
+                }))
+                .send()
+                .await?;
+            if !response.status().is_success() {
+                let status = response.status();
+                let body = response.text().await?;
+                return Err(anyhow!("cloud endpoint returned HTTP {status}: {body}"));
+            }
+            stream_completion(response, &sink).await
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::assistant_turn_from_response;
+    use super::*;
     use serde_json::json;
 
     #[test]
@@ -335,5 +559,62 @@ mod tests {
         let turn = assistant_turn_from_response(&response).unwrap();
         assert_eq!(turn.content.as_deref(), Some("done"));
         assert!(turn.tool_calls.is_empty());
+    }
+
+    #[test]
+    fn accumulator_reassembles_streamed_content_and_emits_each_fragment() {
+        let (sink, mut rx) = TokenSink::channel();
+        let mut acc = StreamAccumulator::default();
+        acc.apply(&json!({"content": "hel"}), &sink);
+        acc.apply(&json!({"content": "lo"}), &sink);
+        let turn = acc.into_turn().unwrap();
+        assert_eq!(turn.content.as_deref(), Some("hello"));
+        assert!(turn.tool_calls.is_empty());
+        // Each non-empty content delta was emitted to the sink, in order.
+        assert_eq!(rx.try_recv().unwrap(), "hel");
+        assert_eq!(rx.try_recv().unwrap(), "lo");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn accumulator_reassembles_tool_call_fragments_by_index() {
+        let sink = TokenSink::none();
+        let mut acc = StreamAccumulator::default();
+        // A tool call streamed across three deltas: id+name, then argument fragments.
+        acc.apply(
+            &json!({"tool_calls":[{"index":0,"id":"c1","function":{"name":"read_file"}}]}),
+            &sink,
+        );
+        acc.apply(
+            &json!({"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":"}}]}),
+            &sink,
+        );
+        acc.apply(
+            &json!({"tool_calls":[{"index":0,"function":{"arguments":"\"a.rs\"}"}}]}),
+            &sink,
+        );
+        let turn = acc.into_turn().unwrap();
+        assert!(turn.content.is_none());
+        assert_eq!(turn.tool_calls.len(), 1);
+        assert_eq!(turn.tool_calls[0].id, "c1");
+        assert_eq!(turn.tool_calls[0].function.name, "read_file");
+        assert_eq!(turn.tool_calls[0].function.arguments, r#"{"path":"a.rs"}"#);
+    }
+
+    #[tokio::test]
+    async fn default_streaming_chunks_the_completion_and_preserves_the_text() {
+        let mut model = ScriptedModel::new(vec![AssistantTurn::message("hello streamed world")]);
+        let (sink, mut rx) = TokenSink::channel();
+        let turn = model
+            .complete_streaming(&[], &json!([]), sink)
+            .await
+            .unwrap();
+        assert_eq!(turn.content.as_deref(), Some("hello streamed world"));
+        let mut tokens = Vec::new();
+        while let Ok(token) = rx.try_recv() {
+            tokens.push(token);
+        }
+        assert!(tokens.len() > 1, "content was streamed as multiple tokens");
+        assert_eq!(tokens.concat(), "hello streamed world");
     }
 }

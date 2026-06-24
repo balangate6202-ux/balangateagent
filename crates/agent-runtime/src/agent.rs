@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::checkpoint::Checkpoint;
 use crate::dispatch::{Dispatch, ToolExecutor, ToolRegistry, dispatch_tool_call};
-use crate::model::{ChatMessage, Model, WireToolCall};
+use crate::model::{ChatMessage, Model, TokenSink, WireToolCall};
 
 const MAX_TURNS: u32 = 12;
 
@@ -118,6 +118,9 @@ pub struct AgentSession<M, E> {
     /// Ids of tool calls that have already executed, so a restored or replayed call is
     /// not run a second time (restart anti-replay).
     executed_call_ids: Vec<String>,
+    /// Where streamed assistant tokens go. Defaults to a no-op sink; the IPC server
+    /// attaches a live one so it can forward `ServerEvent::Token` to a client.
+    token_sink: TokenSink,
     /// When the session runs under a delegation, calls are additionally constrained to
     /// the grant's tool set, budget, and status.
     #[cfg(feature = "collaboration-pack")]
@@ -175,9 +178,16 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
             turns: 0,
             pending: VecDeque::new(),
             executed_call_ids: Vec::new(),
+            token_sink: TokenSink::none(),
             #[cfg(feature = "collaboration-pack")]
             delegation: None,
         }
+    }
+
+    /// Attach a sink for streamed assistant tokens (the IPC server forwards them to a
+    /// client as `ServerEvent::Token`). Without one, tokens are silently dropped.
+    pub fn set_token_sink(&mut self, sink: TokenSink) {
+        self.token_sink = sink;
     }
 
     /// Run this session under a delegation grant: tool calls are additionally restricted
@@ -240,6 +250,7 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
             turns: checkpoint.turns,
             pending: checkpoint.pending.into_iter().collect(),
             executed_call_ids: checkpoint.executed_call_ids,
+            token_sink: TokenSink::none(),
             #[cfg(feature = "collaboration-pack")]
             delegation: None,
         }
@@ -391,7 +402,10 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
                 return Ok(self.failed(format!("agent exceeded {MAX_TURNS} turns")));
             }
             self.turns += 1;
-            let turn = self.model.complete(&self.transcript, &self.tools).await?;
+            let turn = self
+                .model
+                .complete_streaming(&self.transcript, &self.tools, self.token_sink.clone())
+                .await?;
 
             if turn.tool_calls.is_empty() {
                 let response = turn.content.unwrap_or_default();

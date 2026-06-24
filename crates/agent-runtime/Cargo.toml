@@ -20,7 +20,7 @@ serde_json = "1"
 anyhow = "1"
 thiserror = "2"
 reqwest = { version = "0.12", features = ["json"] }
-tokio = { version = "1", features = ["io-util", "net", "rt", "macros", "process", "time"] }
+tokio = { version = "1", features = ["io-util", "net", "rt", "macros", "process", "time", "sync"] }
 regex = "1"
 sha2 = "0.10"
 toml = "0.8"

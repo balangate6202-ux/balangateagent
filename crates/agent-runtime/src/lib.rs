@@ -71,7 +71,8 @@ pub use mcp::{
     StdioMcpTransport, register_mcp_tools,
 };
 pub use model::{
-    AssistantTurn, ChatMessage, CloudProvider, LlamaProvider, Model, ScriptedModel, WireToolCall,
+    AssistantTurn, ChatMessage, CloudProvider, LlamaProvider, Model, ScriptedModel, TokenSink,
+    WireToolCall,
 };
 pub use prompt::{FragmentCategory, PromptAssembler, PromptFragment};
 pub use routing::{EgressCard, ModelRouter, ProviderConfig, RouteOutcome};

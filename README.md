@@ -70,6 +70,7 @@ compiled, plus capability packs enabled by cargo features:
 | IPC protocol + length-delimited JSON codec | ✅ |
 | IPC transport binding (localhost socket + generic streams) | ✅ |
 | Windows named-pipe transport (`serve_pipe_once`, no TCP port exposed) | ✅ |
+| Token streaming: gateway streams (SSE) → session sink → `ServerEvent::Token` | ✅ |
 | Async `ToolExecutor`; n8n as a policy-gated async tool | ✅ |
 | Tauri desktop UI (three-column; in-process commands/events) | ✅ builds & launches |
 
@@ -145,8 +146,6 @@ listed and read workspace files through the policy gate and answered correctly.
 See [`ARCHITECTURE_STATUS.md` §5](ARCHITECTURE_STATUS.md) for the authoritative backlog.
 In short:
 
-- **Token streaming**: `ServerEvent::Token` is defined but not emitted — the model
-  gateway returns whole turns. A streaming gateway slots into the existing serve loop.
 - **Collaboration UI (Phase D)**: the delegation/cascade views, plus propagating live
   cascade state changes to active session contexts.
 - **OS-level shell isolation**: the shell tool enforces a deadline and kill-on-timeout;

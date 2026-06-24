@@ -65,6 +65,62 @@ async fn collect_events<R: AsyncReadExt + Unpin>(reader: &mut R, count: usize) -
     events
 }
 
+/// Read framed ServerEvents until a terminal one (Result/Error/Cancelled) arrives.
+async fn collect_until_terminal<R: AsyncReadExt + Unpin>(reader: &mut R) -> Vec<ServerEvent> {
+    let mut decoder = FrameDecoder::new();
+    let mut events = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        while let Some(event) = decoder.next_frame::<ServerEvent>().unwrap() {
+            let terminal = matches!(
+                event,
+                ServerEvent::Result { .. } | ServerEvent::Error { .. } | ServerEvent::Cancelled
+            );
+            events.push(event);
+            if terminal {
+                return events;
+            }
+        }
+        let n = reader.read(&mut buf).await.unwrap();
+        assert!(n > 0, "stream closed before a terminal event arrived");
+        decoder.push(&buf[..n]);
+    }
+}
+
+#[tokio::test]
+async fn streams_the_final_answer_as_token_events_before_the_result() {
+    let (client, server) = tokio::io::duplex(8192);
+    let (server_reader, server_writer) = tokio::io::split(server);
+    let (mut client_reader, mut client_writer) = tokio::io::split(client);
+
+    // A pure text answer (no tool calls): the session streams it token by token.
+    let model = ScriptedModel::new(vec![AssistantTurn::message("hello streamed world")]);
+    let session = AgentSession::new(model, registry(), OkExecutor);
+    let handle = tokio::spawn(async move { serve(server_reader, server_writer, session).await });
+
+    client_writer
+        .write_all(&encode(&ClientRequest::StartTask { task: "go".into() }).unwrap())
+        .await
+        .unwrap();
+
+    let events = collect_until_terminal(&mut client_reader).await;
+    let tokens: Vec<String> = events
+        .iter()
+        .filter_map(|event| match event {
+            ServerEvent::Token { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(tokens.len() > 1, "answer streamed as multiple tokens");
+    assert_eq!(tokens.concat(), "hello streamed world");
+    // Tokens precede the terminal Result, which carries the whole answer.
+    assert!(matches!(
+        events.last().unwrap(),
+        ServerEvent::Result { response, .. } if response == "hello streamed world"
+    ));
+    handle.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn serves_a_tool_run_and_streams_status_then_result() {
     let (client, server) = tokio::io::duplex(8192);
@@ -83,13 +139,13 @@ async fn serves_a_tool_run_and_streams_status_then_result() {
         .await
         .unwrap();
 
-    let events = collect_events(&mut client_reader, 2).await;
-    assert!(matches!(
-        &events[0],
+    let events = collect_until_terminal(&mut client_reader).await;
+    assert!(events.iter().any(|event| matches!(
+        event,
         ServerEvent::ToolStatus { decision, .. } if decision == "executed"
-    ));
+    )));
     assert!(matches!(
-        &events[1],
+        events.last().unwrap(),
         ServerEvent::Result { response, .. } if response == "All done."
     ));
     handle.await.unwrap().unwrap();
@@ -130,12 +186,12 @@ async fn serves_an_approval_round_trip() {
         .write_all(&encode(&ClientRequest::Approve).unwrap())
         .await
         .unwrap();
-    let second = collect_events(&mut client_reader, 2).await;
-    assert!(matches!(
-        &second[0],
+    let second = collect_until_terminal(&mut client_reader).await;
+    assert!(second.iter().any(|event| matches!(
+        event,
         ServerEvent::ToolStatus { decision, .. } if decision == "executed_after_approval"
-    ));
-    assert!(matches!(&second[1], ServerEvent::Result { .. }));
+    )));
+    assert!(matches!(second.last().unwrap(), ServerEvent::Result { .. }));
     handle.await.unwrap().unwrap();
 }
 
@@ -188,10 +244,14 @@ async fn serves_over_a_real_localhost_socket() {
         .await
         .unwrap();
 
-    let events = collect_events(&mut reader, 2).await;
-    assert!(matches!(&events[0], ServerEvent::ToolStatus { .. }));
+    let events = collect_until_terminal(&mut reader).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ServerEvent::ToolStatus { .. }))
+    );
     assert!(matches!(
-        &events[1],
+        events.last().unwrap(),
         ServerEvent::Result { response, .. } if response == "done over tcp"
     ));
     server.await.unwrap().unwrap();
@@ -230,10 +290,14 @@ async fn serves_over_a_real_named_pipe() {
         .await
         .unwrap();
 
-    let events = collect_events(&mut reader, 2).await;
-    assert!(matches!(&events[0], ServerEvent::ToolStatus { .. }));
+    let events = collect_until_terminal(&mut reader).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ServerEvent::ToolStatus { .. }))
+    );
     assert!(matches!(
-        &events[1],
+        events.last().unwrap(),
         ServerEvent::Result { response, .. } if response == "done over pipe"
     ));
     server.await.unwrap().unwrap();

@@ -18,7 +18,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use crate::agent::{AgentOutcome, AgentSession};
 use crate::dispatch::ToolExecutor;
 use crate::ipc::{ClientRequest, FrameDecoder, ServerEvent, encode};
-use crate::model::Model;
+use crate::model::{Model, TokenSink};
 
 /// Serve one session over a read/write byte stream until the task reaches a terminal
 /// state or the client disconnects.
@@ -37,13 +37,24 @@ where
     let mut buf = [0u8; 4096];
     let mut emitted = 0usize;
 
+    // Attach a live token sink so the model's streamed text reaches the client as
+    // `ServerEvent::Token` frames while the turn is still running.
+    let (sink, mut token_rx) = TokenSink::channel();
+    session.set_token_sink(sink);
+
     while let Some(request) =
         read_frame::<_, ClientRequest>(&mut reader, &mut decoder, &mut buf).await?
     {
         let outcome = match request {
-            ClientRequest::StartTask { task } => session.start(&task).await,
-            ClientRequest::Approve => session.approve().await,
-            ClientRequest::Deny { reason } => session.deny(&reason).await,
+            ClientRequest::StartTask { task } => {
+                drive_with_tokens(&mut writer, &mut token_rx, session.start(&task)).await?
+            }
+            ClientRequest::Approve => {
+                drive_with_tokens(&mut writer, &mut token_rx, session.approve()).await?
+            }
+            ClientRequest::Deny { reason } => {
+                drive_with_tokens(&mut writer, &mut token_rx, session.deny(&reason)).await?
+            }
             ClientRequest::Cancel => {
                 let _ = session.cancel();
                 write_event(&mut writer, &ServerEvent::Cancelled).await?;
@@ -56,6 +67,43 @@ where
         }
     }
     Ok(())
+}
+
+/// Run one drive future to completion while forwarding any tokens it streams to the
+/// client as they arrive. The drive future and the token channel are independent, so the
+/// `select!` interleaves token frames with the model's progress; once the drive resolves,
+/// any tokens still buffered are flushed before the caller emits the outcome. The outer
+/// `Result` is a write/IO error; the inner is the drive's own result.
+async fn drive_with_tokens<W, F>(
+    writer: &mut W,
+    token_rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+    drive: F,
+) -> Result<Result<AgentOutcome>>
+where
+    W: AsyncWrite + Unpin,
+    F: std::future::Future<Output = Result<AgentOutcome>>,
+{
+    tokio::pin!(drive);
+    let mut tokens_open = true;
+    let result = loop {
+        if tokens_open {
+            tokio::select! {
+                result = &mut drive => break result,
+                maybe = token_rx.recv() => match maybe {
+                    Some(token) => {
+                        write_event(writer, &ServerEvent::Token { text: token }).await?;
+                    }
+                    None => tokens_open = false,
+                },
+            }
+        } else {
+            break (&mut drive).await;
+        }
+    };
+    while let Ok(token) = token_rx.try_recv() {
+        write_event(writer, &ServerEvent::Token { text: token }).await?;
+    }
+    Ok(result)
 }
 
 /// Bind a localhost TCP listener, accept exactly one connection, and serve a session

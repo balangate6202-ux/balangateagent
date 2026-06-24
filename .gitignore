@@ -1,4 +1,6 @@
-/target/
+# Build artifacts anywhere (workspace target, the excluded agent-ui crate's own
+# target, and the alternate target dir used in tests).
+**/target/
 /target*/
 /.cargo-target/
 /.cargo-target*/

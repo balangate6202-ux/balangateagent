@@ -95,7 +95,9 @@ Capability packs — **one core base always compiled, packs enabled by cargo fea
 ### Code Pack
 - **Workspace executor** — read + `apply_patch` write that is **TOCTOU-safe**
   (reparse-point rejection, single handle bind).
-- **Shell** — approval-gated, risk-ranked, deadline + kill-on-timeout, cwd-confined.
+- **Shell** — approval-gated, risk-ranked, deadline, cwd-confined. On timeout the whole
+  **process tree** is killed via a Windows kill-on-close Job Object (so detached
+  grandchildren die too), not just the direct child.
 - **Git change-set** — base revision, diff, discard, compare.
 
 ### Desktop & Office Pack
@@ -148,7 +150,7 @@ Capability packs — **one core base always compiled, packs enabled by cargo fea
 
 ## 4. Test matrix
 
-**177 tests across 22 binaries, all green** with `--all-features`; `cargo fmt --check`
+**178 tests across 22 binaries, all green** with `--all-features`; `cargo fmt --check`
 clean. `agent-core` alone carries 32 tests on the policy core.
 
 | Surface | Representative coverage |
@@ -164,6 +166,7 @@ clean. `agent-core` alone carries 32 tests on the policy core.
 | MCP | local-catalog capability; secret-bearing args blocked; SSE/JSON body parser; **real stdio + HTTP JSON-RPC handshake/list/call against spawned stubs** |
 | IPC | framed status→result over duplex, real localhost socket, **real Windows named pipe** |
 | Streaming | SSE delta accumulator (content + tool-call reassembly); **final answer streamed as `Token` events before `Result`** end-to-end through serve |
+| Shell isolation | deadline timeout; **process-tree kill via Job Object** (detached grandchild killed; positive-control proves the marker mechanism) |
 | Secret store | redaction; DPAPI protect/unprotect round-trip |
 
 End-to-end: `examples/live_smoke.rs` runs the full stack against a live Qwen server — the
@@ -176,8 +179,9 @@ audit trail.
 
 - **Collaboration UI (Phase D)** — the delegation/cascade views, plus propagating live
   cascade state changes to active session contexts.
-- **OS-level shell isolation** — process-group / job-object resource limits beyond the
-  current deadline + kill-on-timeout.
+- **Shell hardening (further)** — the Job Object kills the tree on timeout; CPU/memory
+  resource caps via the same job's limit flags are a later addition. A Unix process-group
+  equivalent (`setsid` + kill-process-group) is the cross-platform counterpart.
 
 ---
 

@@ -59,6 +59,7 @@ compiled, plus capability packs enabled by cargo features:
 | Git change-set (base revision, diff, discard, compare) | ✅ |
 | Web search tool (Tavily + fallback, egress-scanned, citations) | ✅ |
 | Shell tool (approval-gated, risk-ranked, deadline + cwd confinement) | ✅ |
+| Shell process-tree kill on timeout (Windows Job Object, kill-on-close) | ✅ |
 | Composite executor (route fs/web/shell/n8n/MCP in one session) | ✅ |
 | MCP read-only tools (Phase A: capability from local catalog, gated) | ✅ |
 | MCP transports: real stdio JSON-RPC 2.0 + Streamable-HTTP (JSON & SSE) | ✅ |
@@ -148,5 +149,6 @@ In short:
 
 - **Collaboration UI (Phase D)**: the delegation/cascade views, plus propagating live
   cascade state changes to active session contexts.
-- **OS-level shell isolation**: the shell tool enforces a deadline and kill-on-timeout;
-  process-group/job-object resource limits are a later hardening milestone.
+- **Shell resource caps**: the shell tool kills the whole process tree on timeout (Job
+  Object); CPU/memory limits via the same job, and a Unix process-group equivalent, are
+  later additions.

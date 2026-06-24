@@ -1,37 +1,37 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Desktop Agent</title>
+    <title>桌面智能体</title>
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
     <main class="workspace">
-      <!-- Left: task history / queue -->
+      <!-- 左:任务历史 / 队列 -->
       <section class="col col-left">
-        <h2>Tasks</h2>
-        <textarea id="task-input" rows="3" placeholder="Describe a task for the agent…"></textarea>
-        <button id="run-btn">Run task</button>
+        <h2>任务</h2>
+        <textarea id="task-input" rows="3" placeholder="描述一个交给智能体的任务…"></textarea>
+        <button id="run-btn">运行任务</button>
         <ul id="task-history" class="history"></ul>
       </section>
 
-      <!-- Center: conversation, plan, tool results -->
+      <!-- 中:对话、计划、工具结果 -->
       <section class="col col-center">
-        <h2>Execution</h2>
+        <h2>对话</h2>
         <div id="log" class="log"></div>
       </section>
 
-      <!-- Right: approvals, status -->
+      <!-- 右:审批、状态 -->
       <section class="col col-right">
-        <h2>Approval</h2>
-        <div id="approval" class="approval empty">No pending approval.</div>
+        <h2>审批</h2>
+        <div id="approval" class="approval empty">暂无待审批。</div>
         <div class="approval-actions">
-          <button id="approve-btn" disabled>Approve</button>
-          <button id="deny-btn" disabled>Deny</button>
+          <button id="approve-btn" disabled>批准</button>
+          <button id="deny-btn" disabled>拒绝</button>
         </div>
-        <h2>Status</h2>
-        <div id="status" class="status">Kernel ready · model gated</div>
+        <h2>状态</h2>
+        <div id="status" class="status">内核就绪 · 模型受控</div>
       </section>
     </main>
     <script src="app.js"></script>

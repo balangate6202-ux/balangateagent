@@ -36,6 +36,27 @@ function addEntry(kind, tag, text) {
   log.scrollTop = log.scrollHeight;
 }
 
+// The assistant's answer streams in token by token; accumulate it into a single
+// growing "回答" bubble rather than one entry per fragment.
+let streamEntry = null;
+function appendToken(text) {
+  if (!streamEntry) {
+    streamEntry = el("div", "entry result");
+    streamEntry.appendChild(el("span", "tag", "回答"));
+    streamEntry.body = el("span", "body", "");
+    streamEntry.appendChild(streamEntry.body);
+    log.appendChild(streamEntry);
+  }
+  streamEntry.body.textContent += text;
+  log.scrollTop = log.scrollHeight;
+}
+function endStream(suffix) {
+  if (streamEntry) {
+    if (suffix) streamEntry.body.textContent += suffix;
+    streamEntry = null;
+  }
+}
+
 function setApproval(card) {
   clear(approval);
   if (!card) {
@@ -62,6 +83,9 @@ function setApproval(card) {
 
 function handleEvent(ev) {
   switch (ev.type) {
+    case "token":
+      appendToken(ev.text);
+      break;
     case "tool_status": {
       const kind = ev.decision.startsWith("executed")
         ? "executed"
@@ -73,28 +97,33 @@ function handleEvent(ev) {
       break;
     }
     case "approval_request":
-      addEntry("tool", "approval", `${ev.card.tool}.${ev.card.action} needs approval`);
+      addEntry("tool", "审批", `${ev.card.tool}.${ev.card.action} 需要审批`);
       setApproval(ev.card);
-      status.textContent = "Awaiting approval";
+      status.textContent = "等待审批";
       break;
     case "result": {
       const evidence = (ev.evidence && ev.evidence.length)
-        ? `  ·  evidence: ${ev.evidence.join(", ")}`
-        : "  ·  evidence: none (read-only)";
-      addEntry("result", "result", `${ev.response}${evidence}`);
+        ? `  ·  证据:${ev.evidence.join(", ")}`
+        : "  ·  证据:无(只读)";
+      // If the answer was streamed, just append the evidence note to that bubble;
+      // otherwise (e.g. a tool-only turn) render the response as a fresh entry.
+      if (streamEntry) endStream(evidence);
+      else addEntry("result", "回答", `${ev.response}${evidence}`);
       setApproval(null);
-      status.textContent = "Kernel ready · model gated";
+      status.textContent = "内核就绪 · 模型受控";
       runBtn.disabled = false;
       break;
     }
     case "error":
-      addEntry("error", "error", ev.message);
+      endStream();
+      addEntry("error", "错误", ev.message);
       setApproval(null);
-      status.textContent = "Kernel ready · model gated";
+      status.textContent = "内核就绪 · 模型受控";
       runBtn.disabled = false;
       break;
     case "cancelled":
-      addEntry("error", "cancelled", "task cancelled");
+      endStream();
+      addEntry("error", "已取消", "任务已取消");
       setApproval(null);
       runBtn.disabled = false;
       break;
@@ -108,34 +137,35 @@ listen("server-event", (event) => handleEvent(event.payload));
 runBtn.addEventListener("click", async () => {
   const task = taskInput.value.trim();
   if (!task) return;
+  streamEntry = null;
   history.prepend(el("li", null, task));
-  addEntry("tool", "task", task);
+  addEntry("tool", "任务", task);
   runBtn.disabled = true;
-  status.textContent = "Running";
+  status.textContent = "运行中…";
   try {
     await invoke("start_task", { task });
   } catch (e) {
-    addEntry("error", "error", String(e));
+    addEntry("error", "错误", String(e));
     runBtn.disabled = false;
   }
 });
 
 approveBtn.addEventListener("click", async () => {
   setApproval(null);
-  status.textContent = "Running";
+  status.textContent = "运行中…";
   try {
     await invoke("approve");
   } catch (e) {
-    addEntry("error", "error", String(e));
+    addEntry("error", "错误", String(e));
   }
 });
 
 denyBtn.addEventListener("click", async () => {
   setApproval(null);
-  status.textContent = "Running";
+  status.textContent = "运行中…";
   try {
     await invoke("deny", { reason: "rejected by user" });
   } catch (e) {
-    addEntry("error", "error", String(e));
+    addEntry("error", "错误", String(e));
   }
 });

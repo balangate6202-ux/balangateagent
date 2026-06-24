@@ -10,7 +10,7 @@
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "Desktop Agent",
+        "title": "桌面智能体 · Desktop Agent",
         "width": 1280,
         "height": 820
       }

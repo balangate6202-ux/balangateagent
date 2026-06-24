@@ -15,10 +15,10 @@ use std::time::Duration;
 use agent_core::{ApprovalCard, ConnectorCapability};
 use agent_runtime::config::ProviderKindConfig;
 use agent_runtime::{
-    AgentOutcome, AgentSession, CompositeExecutor, Config, LlamaProvider, ShellExecutor,
+    AgentOutcome, AgentSession, CompositeExecutor, Config, LlamaProvider, ShellExecutor, TokenSink,
     ToolRegistry, ToolSpec, WorkspaceExecutor,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, State};
 use tokio::sync::Mutex;
 
@@ -43,10 +43,17 @@ struct AppState {
 }
 
 #[tauri::command]
-async fn start_task(app: AppHandle, state: State<'_, AppState>, task: String) -> Result<(), String> {
+async fn start_task(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task: String,
+) -> Result<(), String> {
     let mut session = build_session(&state.config).map_err(|e| e.to_string())?;
     *state.emitted.lock().await = 0;
-    let outcome = session.start(&task).await.map_err(|e| e.to_string())?;
+    let forwarder = begin_stream(&app, &mut session);
+    let outcome = session.start(&task).await;
+    end_stream(&mut session, forwarder).await;
+    let outcome = outcome.map_err(|e| e.to_string())?;
     emit_outcome(&app, &state, &outcome).await;
     *state.session.lock().await = Some(session);
     Ok(())
@@ -56,7 +63,10 @@ async fn start_task(app: AppHandle, state: State<'_, AppState>, task: String) ->
 async fn approve(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let mut guard = state.session.lock().await;
     let session = guard.as_mut().ok_or("no active session")?;
-    let outcome = session.approve().await.map_err(|e| e.to_string())?;
+    let forwarder = begin_stream(&app, session);
+    let outcome = session.approve().await;
+    end_stream(session, forwarder).await;
+    let outcome = outcome.map_err(|e| e.to_string())?;
     emit_outcome(&app, &state, &outcome).await;
     Ok(())
 }
@@ -65,9 +75,33 @@ async fn approve(app: AppHandle, state: State<'_, AppState>) -> Result<(), Strin
 async fn deny(app: AppHandle, state: State<'_, AppState>, reason: String) -> Result<(), String> {
     let mut guard = state.session.lock().await;
     let session = guard.as_mut().ok_or("no active session")?;
-    let outcome = session.deny(&reason).await.map_err(|e| e.to_string())?;
+    let forwarder = begin_stream(&app, session);
+    let outcome = session.deny(&reason).await;
+    end_stream(session, forwarder).await;
+    let outcome = outcome.map_err(|e| e.to_string())?;
     emit_outcome(&app, &state, &outcome).await;
     Ok(())
+}
+
+/// Attach a live `TokenSink` to the session and spawn a task that forwards each streamed
+/// fragment to the WebView as a `token` event, so the model's answer appears live instead
+/// of all at once. Pair with `end_stream` once the turn finishes.
+fn begin_stream(app: &AppHandle, session: &mut HostSession) -> tokio::task::JoinHandle<()> {
+    let (sink, mut tokens) = TokenSink::channel();
+    session.set_token_sink(sink);
+    let app_tokens = app.clone();
+    tokio::spawn(async move {
+        while let Some(text) = tokens.recv().await {
+            let _ = app_tokens.emit("server-event", json!({ "type": "token", "text": text }));
+        }
+    })
+}
+
+/// Drop the session's token sink so the channel closes, then wait for the forwarder to
+/// drain the last fragments and exit.
+async fn end_stream(session: &mut HostSession, forwarder: tokio::task::JoinHandle<()>) {
+    session.set_token_sink(TokenSink::none());
+    let _ = forwarder.await;
 }
 
 #[tauri::command]

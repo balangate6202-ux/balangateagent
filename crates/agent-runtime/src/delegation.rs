@@ -10,6 +10,8 @@
 //! tests are deterministic; the production kernel substitutes a real clock.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use agent_core::Classification;
 
@@ -49,19 +51,66 @@ impl Budget {
     };
 }
 
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GrantStatus {
-    Active,
+    Active = 0,
     /// Recoverable: a parent-suspend cascade pauses the subtree without cancelling
     /// in-flight calls; each node is resumed individually after its own reconcile.
-    Suspended,
-    Revoked,
-    Expired,
+    Suspended = 1,
+    Revoked = 2,
+    Expired = 3,
     /// Terminal: a parent-terminate cascade cancels in-flight work and freezes side
     /// effects as non-replayable (the runtime keeps them in the checkpoint's executed
     /// set); unused budget is reclaimed to the parent.
-    Terminated,
+    Terminated = 4,
 }
+
+impl GrantStatus {
+    /// Decode a status byte. Fail-closed: an unrecognized value reads as `Terminated`
+    /// (the most restrictive terminal state) rather than defaulting to `Active`.
+    fn from_u8(value: u8) -> Self {
+        match value {
+            0 => Self::Active,
+            1 => Self::Suspended,
+            2 => Self::Revoked,
+            3 => Self::Expired,
+            _ => Self::Terminated,
+        }
+    }
+}
+
+/// A live, shareable handle to one grant's status. The kernel writes it on every
+/// suspend/terminate/revoke/resume cascade; a session holding a clone reads the current
+/// value before each delegated call, so a cascade takes effect mid-flight without the
+/// session polling the kernel. Cloning shares the same cell (an in-flight session and the
+/// kernel see each other's view).
+#[derive(Clone, Debug)]
+pub struct LiveStatus(Arc<AtomicU8>);
+
+impl LiveStatus {
+    fn new(status: GrantStatus) -> Self {
+        Self(Arc::new(AtomicU8::new(status as u8)))
+    }
+
+    /// The grant's current status, as last written by the kernel.
+    pub fn get(&self) -> GrantStatus {
+        GrantStatus::from_u8(self.0.load(Ordering::Acquire))
+    }
+
+    fn set(&self, status: GrantStatus) {
+        self.0.store(status as u8, Ordering::Release);
+    }
+}
+
+// Two handles are equal when they currently read the same status, so a `DelegationContext`
+// carrying a live handle can still derive `PartialEq`/`Eq`.
+impl PartialEq for LiveStatus {
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+impl Eq for LiveStatus {}
 
 /// A delegation authorization. The live model/executor are rejoined elsewhere; this is
 /// the authorization envelope only.
@@ -140,13 +189,17 @@ pub enum DelegationError {
 pub const MAX_DEPTH: u8 = 3;
 pub const MAX_FANOUT: usize = 8;
 
-/// A session-side snapshot of a grant's authority, consulted before every tool call so
-/// the delegation actually constrains execution (not just the grant algebra). The
-/// runtime refreshes `status` when the kernel suspends/terminates the grant.
+/// A session-side view of a grant's authority, consulted before every tool call so the
+/// delegation actually constrains execution (not just the grant algebra). When built via
+/// `DelegationKernel::context_for`, it carries a `live` handle, so a kernel
+/// suspend/terminate/revoke cascade denies the session's next call without any polling.
+/// Built via `from_grant`, it is a plain snapshot (`status` is the only source).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DelegationContext {
     pub grant_id: GrantId,
     pub status: GrantStatus,
+    /// Live link to the kernel's status cell, when the context was issued by the kernel.
+    pub live: Option<LiveStatus>,
     pub tool_grants: Vec<String>,
     pub remaining_calls: u32,
 }
@@ -162,18 +215,30 @@ pub enum DelegationDenied {
 }
 
 impl DelegationContext {
+    /// A snapshot context with no live link: `status` is fixed at construction.
     pub fn from_grant(grant: &DelegationGrant) -> Self {
         Self {
             grant_id: grant.id,
             status: grant.status,
+            live: None,
             tool_grants: grant.tool_grants.clone(),
             remaining_calls: grant.budget.tool_calls,
         }
     }
 
+    /// The authoritative current status: the live cell when present (so a kernel cascade
+    /// is reflected immediately), otherwise the cached snapshot.
+    fn current_status(&self) -> GrantStatus {
+        match &self.live {
+            Some(live) => live.get(),
+            None => self.status,
+        }
+    }
+
     /// Authorize a tool call under this grant, consuming one tool-call from its budget.
+    /// Reads the live status first, so a cascade that lands mid-session is enforced here.
     pub fn authorize(&mut self, function_name: &str) -> Result<(), DelegationDenied> {
-        if self.status != GrantStatus::Active {
+        if self.current_status() != GrantStatus::Active {
             return Err(DelegationDenied::NotActive);
         }
         if !self.tool_grants.iter().any(|t| t == function_name) {
@@ -186,7 +251,7 @@ impl DelegationContext {
         Ok(())
     }
 
-    /// Refresh the cached status (e.g. after a kernel suspend/terminate cascade).
+    /// Refresh the cached snapshot status (for a context with no live link).
     pub fn set_status(&mut self, status: GrantStatus) {
         self.status = status;
     }
@@ -219,6 +284,8 @@ fn narrows(request: &GrantRequest, parent: &DelegationGrant) -> bool {
 pub struct DelegationKernel {
     grants: HashMap<GrantId, DelegationGrant>,
     children: HashMap<GrantId, Vec<GrantId>>,
+    /// Live status cell per grant, shared with any session running under it.
+    statuses: HashMap<GrantId, LiveStatus>,
     next_id: GrantId,
 }
 
@@ -257,11 +324,37 @@ impl DelegationKernel {
                 depth: 0,
             },
         );
+        self.statuses
+            .insert(id, LiveStatus::new(GrantStatus::Active));
         id
     }
 
     pub fn get(&self, id: GrantId) -> Option<&DelegationGrant> {
         self.grants.get(&id)
+    }
+
+    /// A live session-side context for a grant: its `authorize` reads the shared status
+    /// cell, so a later kernel cascade denies the session's next call automatically.
+    pub fn context_for(&self, id: GrantId) -> Option<DelegationContext> {
+        let grant = self.grants.get(&id)?;
+        Some(DelegationContext {
+            grant_id: id,
+            status: grant.status,
+            live: self.statuses.get(&id).cloned(),
+            tool_grants: grant.tool_grants.clone(),
+            remaining_calls: grant.budget.tool_calls,
+        })
+    }
+
+    /// Set a grant's status in both the kernel record and its live cell, so any session
+    /// holding the cell observes the change before its next delegated call.
+    fn write_status(&mut self, id: GrantId, status: GrantStatus) {
+        if let Some(grant) = self.grants.get_mut(&id) {
+            grant.status = status;
+        }
+        if let Some(live) = self.statuses.get(&id) {
+            live.set(status);
+        }
     }
 
     /// Validate and issue a child grant under `parent_id`. `approval` must be `Approved`
@@ -354,14 +447,16 @@ impl DelegationKernel {
                 depth: parent.depth + 1,
             },
         );
+        self.statuses
+            .insert(id, LiveStatus::new(GrantStatus::Active));
         self.children.entry(parent_id).or_default().push(id);
         Ok(id)
     }
 
     /// Revoke a grant with immediate effect.
     pub fn revoke(&mut self, id: GrantId) {
-        if let Some(grant) = self.grants.get_mut(&id) {
-            grant.status = GrantStatus::Revoked;
+        if self.grants.contains_key(&id) {
+            self.write_status(id, GrantStatus::Revoked);
         }
     }
 
@@ -369,10 +464,8 @@ impl DelegationKernel {
     /// not cancel in-flight work and does not reclaim budget (the subtree can resume).
     pub fn suspend(&mut self, id: GrantId) {
         for node in self.subtree(id) {
-            if let Some(grant) = self.grants.get_mut(&node)
-                && grant.status == GrantStatus::Active
-            {
-                grant.status = GrantStatus::Suspended;
+            if self.grants.get(&node).map(|g| g.status) == Some(GrantStatus::Active) {
+                self.write_status(node, GrantStatus::Suspended);
             }
         }
     }
@@ -392,8 +485,8 @@ impl DelegationKernel {
             parent.budget = parent.budget.add(&reclaimed);
         }
         for node in subtree {
+            self.write_status(node, GrantStatus::Terminated);
             if let Some(grant) = self.grants.get_mut(&node) {
-                grant.status = GrantStatus::Terminated;
                 grant.budget = Budget::ZERO;
             }
         }
@@ -403,17 +496,18 @@ impl DelegationKernel {
     /// is the result of the node's own `resume_after_reconcile` (no pending side effects,
     /// boundary unchanged); a parent resuming does not revive its children automatically.
     pub fn resume(&mut self, id: GrantId, reconciled: bool) -> Result<(), DelegationError> {
-        let grant = self
+        let status = self
             .grants
-            .get_mut(&id)
-            .ok_or(DelegationError::ParentNotActive)?;
-        if grant.status != GrantStatus::Suspended {
+            .get(&id)
+            .ok_or(DelegationError::ParentNotActive)?
+            .status;
+        if status != GrantStatus::Suspended {
             return Err(DelegationError::NotSuspended);
         }
         if !reconciled {
             return Err(DelegationError::ReconcileRequired);
         }
-        grant.status = GrantStatus::Active;
+        self.write_status(id, GrantStatus::Active);
         Ok(())
     }
 
@@ -823,6 +917,51 @@ mod tests {
         assert_eq!(kernel.get(child).unwrap().status, GrantStatus::Active);
         // grandchild still suspended (independent reconcile)
         assert_eq!(kernel.get(grand).unwrap().status, GrantStatus::Suspended);
+    }
+
+    #[test]
+    fn a_live_context_observes_kernel_cascades_without_manual_refresh() {
+        let (mut kernel, root) = kernel_with_root();
+        let child = kernel
+            .issue(root, narrowed_request("c"), ApprovalOutcome::NotEvaluated)
+            .unwrap();
+        let mut context = kernel.context_for(child).unwrap();
+
+        // Authorized while active.
+        assert!(context.authorize("read_file").is_ok());
+
+        // A parent-suspend cascade flips the shared cell; the SAME context (no manual
+        // set_status) now denies, because authorize reads the live status.
+        kernel.suspend(root);
+        assert_eq!(
+            context.authorize("read_file"),
+            Err(DelegationDenied::NotActive)
+        );
+
+        // Per-node resume revives it, observed live again.
+        kernel.resume(child, true).unwrap();
+        assert!(context.authorize("read_file").is_ok());
+
+        // Terminate is terminal and likewise observed live.
+        kernel.terminate(child);
+        assert_eq!(
+            context.authorize("read_file"),
+            Err(DelegationDenied::NotActive)
+        );
+    }
+
+    #[test]
+    fn a_snapshot_context_does_not_see_later_cascades() {
+        // `from_grant` has no live link, so it stays at its captured status — this is why
+        // the live path exists.
+        let (mut kernel, root) = kernel_with_root();
+        let child = kernel
+            .issue(root, narrowed_request("c"), ApprovalOutcome::NotEvaluated)
+            .unwrap();
+        let mut snapshot = DelegationContext::from_grant(kernel.get(child).unwrap());
+        kernel.suspend(root);
+        // The snapshot is stale: it still authorizes despite the kernel suspend.
+        assert!(snapshot.authorize("read_file").is_ok());
     }
 
     #[test]

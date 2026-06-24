@@ -3,10 +3,15 @@
 //! when the grant is not active.
 #![cfg(feature = "collaboration-pack")]
 
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use agent_core::ConnectorCapability;
 use agent_runtime::{
-    AgentOutcome, AgentSession, Budget, DelegationContext, DelegationKernel, GrantRequest,
-    GrantStatus, ScriptedModel, ToolExecutor, ToolRegistry, ToolSpec, model::AssistantTurn,
+    AgentOutcome, AgentSession, ApprovalOutcome, Budget, DelegationContext, DelegationKernel,
+    GrantRequest, GrantStatus, ScriptedModel, ToolExecutor, ToolRegistry, ToolSpec,
+    model::AssistantTurn,
 };
 use serde_json::{Value, json};
 
@@ -127,6 +132,94 @@ async fn a_suspended_grant_denies_all_calls() {
         AgentOutcome::Responded { audit, .. } => {
             assert_eq!(audit[0].decision, "denied");
             assert!(audit[0].detail.contains("not active"));
+        }
+        other => panic!("expected Responded, got {other:?}"),
+    }
+}
+
+/// An executor that, on its first call, performs a control-plane `suspend` on the shared
+/// kernel — simulating a parent suspend cascade landing while the session is mid-flight.
+#[derive(Clone)]
+struct SuspendOnFirstCall {
+    kernel: Arc<Mutex<DelegationKernel>>,
+    grant: u64,
+    fired: Arc<AtomicBool>,
+}
+impl ToolExecutor for SuspendOnFirstCall {
+    fn execute(
+        &self,
+        tool: &str,
+        _action: &str,
+        _params: &Value,
+    ) -> impl std::future::Future<Output = Result<Value, String>> + Send {
+        if !self.fired.swap(true, Ordering::SeqCst) {
+            self.kernel.lock().unwrap().suspend(self.grant);
+        }
+        std::future::ready(Ok(json!({ "ran": tool })))
+    }
+}
+
+#[tokio::test]
+async fn a_kernel_suspend_mid_session_denies_the_next_delegated_call() {
+    // A live context wired to the kernel's status cell. The session runs two calls; the
+    // first triggers a kernel suspend, which the second must observe live and be denied.
+    let kernel = Arc::new(Mutex::new(DelegationKernel::new()));
+    let (child, context) = {
+        let mut k = kernel.lock().unwrap();
+        let root = k.register_root(
+            "root",
+            "t",
+            vec!["/ws".into()],
+            agent_core::Classification::Internal,
+            vec!["read_file".into(), "search_text".into()],
+            100,
+            Budget {
+                tokens: 1000,
+                tool_calls: 50,
+            },
+        );
+        let child = k
+            .issue(
+                root,
+                GrantRequest {
+                    child_agent: "child".into(),
+                    parent_task: "t".into(),
+                    workspace_roots: vec!["/ws".into()],
+                    max_classification: agent_core::Classification::Internal,
+                    tool_grants: vec!["read_file".into()],
+                    expires_at: 80,
+                    budget: Budget {
+                        tokens: 100,
+                        tool_calls: 5,
+                    },
+                },
+                ApprovalOutcome::NotEvaluated,
+            )
+            .unwrap();
+        let context = k.context_for(child).unwrap();
+        (child, context)
+    };
+
+    let executor = SuspendOnFirstCall {
+        kernel: kernel.clone(),
+        grant: child,
+        fired: Arc::new(AtomicBool::new(false)),
+    };
+    let model = ScriptedModel::new(vec![
+        AssistantTurn::tool_call("c1", "read_file", r#"{}"#),
+        AssistantTurn::tool_call("c2", "read_file", r#"{}"#),
+        AssistantTurn::message("done"),
+    ]);
+    let mut session = AgentSession::new(model, registry(), executor).under_delegation(context);
+    match session.start("go").await.unwrap() {
+        AgentOutcome::Responded { audit, .. } => {
+            // First call executed; the live suspend then denies the second.
+            assert_eq!(audit.iter().filter(|r| r.decision == "executed").count(), 1);
+            let denied = audit
+                .iter()
+                .find(|r| r.decision == "denied")
+                .expect("second call denied");
+            assert!(denied.detail.contains("not active"));
         }
         other => panic!("expected Responded, got {other:?}"),
     }

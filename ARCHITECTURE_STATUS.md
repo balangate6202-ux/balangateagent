@@ -126,6 +126,11 @@ Capability packs — **one core base always compiled, packs enabled by cargo fea
   effect; terminated budget is reclaimed to the parent.
 - **Runtime gate** — a session `under_delegation` is restricted to the grant's tool set,
   consumes its tool-call budget, and is denied when the grant is not active.
+- **Live cascade propagation** — a context built via `context_for` shares a live status
+  cell (`Arc<AtomicU8>`) with the kernel; a suspend/terminate/revoke lands on an in-flight
+  session at its next delegated call (read before each `authorize`), no polling. Decode is
+  fail-closed (unknown byte → `Terminated`). `from_grant` remains a stale snapshot by
+  design — the live path is why it exists. *(I6)*
 - **Untrusted messages** — `UntrustedMessage` is untrusted *by type*: no trusted
   constructor, no method that yields a tool call; the only consumption path frames the
   body as untrusted context. Forwarding keeps classification monotonic non-decreasing and
@@ -150,7 +155,7 @@ Capability packs — **one core base always compiled, packs enabled by cargo fea
 
 ## 4. Test matrix
 
-**178 tests across 22 binaries, all green** with `--all-features`; `cargo fmt --check`
+**181 tests across 22 binaries, all green** with `--all-features`; `cargo fmt --check`
 clean. `agent-core` alone carries 32 tests on the policy core.
 
 | Surface | Representative coverage |
@@ -161,7 +166,7 @@ clean. `agent-core` alone carries 32 tests on the policy core.
 | Egress / injection | outbound secret block; inbound results framed untrusted |
 | Checkpoint | JSON round-trip; repeated call id runs once; restored side effect not replayed |
 | Autonomy | DAG validation/cycle reject; tiered retry; evidence-gated completion; **checkpointed restart skips Done steps** |
-| Delegation | monotonic narrowing; depth/fan-out caps; cascade suspend/terminate/resume; budget cap + reclaim; non-granted tool denied in live session |
+| Delegation | monotonic narrowing; depth/fan-out caps; cascade suspend/terminate/resume; budget cap + reclaim; non-granted tool denied in live session; **kernel suspend mid-session denies the next call (live cell); snapshot stays stale by design** |
 | Collaboration | multi-hop classification non-decreasing + lineage; untrusted consumption path; post leak rejection |
 | MCP | local-catalog capability; secret-bearing args blocked; SSE/JSON body parser; **real stdio + HTTP JSON-RPC handshake/list/call against spawned stubs** |
 | IPC | framed status→result over duplex, real localhost socket, **real Windows named pipe** |
@@ -177,8 +182,9 @@ audit trail.
 
 ## 5. Remaining work toward a shippable v1
 
-- **Collaboration UI (Phase D)** — the delegation/cascade views, plus propagating live
-  cascade state changes to active session contexts.
+- **Collaboration UI (Phase D)** — the delegation/cascade *views*. The backend half (live
+  cascade propagation to active session contexts) is done; what remains is the Tauri UI to
+  visualize the grant tree and drive suspend/terminate/resume.
 - **Shell hardening (further)** — the Job Object kills the tree on timeout; CPU/memory
   resource caps via the same job's limit flags are a later addition. A Unix process-group
   equivalent (`setsid` + kill-process-group) is the cross-platform counterpart.

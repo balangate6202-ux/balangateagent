@@ -10,14 +10,16 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use agent_core::{ApprovalCard, ConnectorCapability};
-use agent_runtime::config::ProviderKindConfig;
 use agent_runtime::{
     component_views, AgentOutcome, AgentSession, ComponentRegistry, ComponentView,
-    CompositeExecutor, Config, LlamaProvider, ShellExecutor, TokenSink, ToolRegistry, ToolSpec,
-    WorkspaceExecutor,
+    CompositeExecutor, Config, LlamaProvider, LocalModelConfig, LocalModelServer, ShellExecutor,
+    TokenSink, ToolRegistry, ToolSpec, WorkspaceExecutor,
 };
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, State};
@@ -42,6 +44,27 @@ struct AppState {
     session: Mutex<Option<HostSession>>,
     emitted: Mutex<usize>,
     components: ComponentRegistry,
+    /// The self-managed local llama-server (kept alive; killed on app exit). `None` when
+    /// no local llama-server/GGUF was discovered (then we fall back to the config endpoint).
+    /// Held purely for RAII — dropping it (on app exit) kills the process.
+    #[allow(dead_code)]
+    model_server: Mutex<Option<LocalModelServer>>,
+    /// The endpoint the model gateway should target (the local server, or config fallback).
+    model_endpoint: String,
+    /// A human label for the active model (shown in the UI).
+    model_label: String,
+    /// Set true once the local server answers `/health` (model loaded).
+    model_ready: Arc<AtomicBool>,
+}
+
+/// The model's load/ready status, for the UI to show "loading / ready".
+#[tauri::command]
+fn model_status(state: State<'_, AppState>) -> Value {
+    json!({
+        "ready": state.model_ready.load(Ordering::Relaxed),
+        "endpoint": state.model_endpoint,
+        "label": state.model_label,
+    })
 }
 
 /// Read-only: the component palette (each component's id/kind/kernel-risk/description).
@@ -75,7 +98,11 @@ async fn start_task(
     state: State<'_, AppState>,
     task: String,
 ) -> Result<(), String> {
-    let mut session = build_session(&state.config).map_err(|e| e.to_string())?;
+    let mut session = build_session(&state.config, &state.model_endpoint, &state.model_label)
+        .map_err(|e| e.to_string())?;
+    // llama-server streaming here is driven non-streamed for now (the gateway's streaming
+    // path is endpoint-sensitive); the model is fast, so at-once replies are fine.
+    session.set_streaming(false);
     *state.emitted.lock().await = 0;
     let forwarder = begin_stream(&app, &mut session);
     let outcome = session.start(&task).await;
@@ -211,18 +238,9 @@ fn card_to_value(card: &ApprovalCard) -> Value {
     })
 }
 
-fn build_session(config: &Config) -> anyhow::Result<HostSession> {
+fn build_session(config: &Config, endpoint: &str, model_name: &str) -> anyhow::Result<HostSession> {
     let root = config.workspace.root.clone();
-    let provider = config
-        .model
-        .providers
-        .iter()
-        .find(|p| p.id == config.model.default)
-        .expect("validated: default model exists");
-    if provider.kind != ProviderKindConfig::Local {
-        anyhow::bail!("the UI MVP supports a local default provider");
-    }
-    let model = LlamaProvider::new(&provider.endpoint, &provider.model, 0.1);
+    let model = LlamaProvider::new(endpoint, model_name, 0.1);
     let registry = build_registry(&root);
     let executor = CompositeExecutor::new()
         .route("fs", WorkspaceExecutor::new(&root)?)
@@ -300,15 +318,179 @@ fn load_config() -> Config {
     Config::from_toml(&source).expect("valid agent configuration")
 }
 
+/// Isolated port for our self-managed llama-server (away from LM Studio's 1234).
+const LOCAL_MODEL_PORT: u16 = 18234;
+
+fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+}
+
+fn newest_named(root: &Path, name: &str) -> Option<PathBuf> {
+    let mut files = Vec::new();
+    walk(root, &mut files);
+    files
+        .into_iter()
+        .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some(name))
+        .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+}
+
+fn find_qwen_gguf(root: &Path) -> Option<PathBuf> {
+    let mut files = Vec::new();
+    walk(root, &mut files);
+    let ggufs: Vec<PathBuf> = files
+        .into_iter()
+        .filter(|p| {
+            let n = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            n.ends_with(".gguf") && n.contains("qwen") && !n.contains("mmproj")
+        })
+        .collect();
+    // Prefer the Q4_K_M quant the design names as the baseline.
+    ggufs
+        .iter()
+        .find(|p| p.to_string_lossy().to_lowercase().contains("q4_k_m"))
+        .cloned()
+        .or_else(|| ggufs.into_iter().next())
+}
+
+/// Vendor dirs holding the CUDA runtime DLLs (cudart/cublas) that ggml-cuda.dll needs;
+/// LM Studio keeps them outside the backend dir.
+fn cuda_vendor_dirs(home: &Path) -> Vec<PathBuf> {
+    let vendor = home.join(".lmstudio/extensions/backends/vendor");
+    let mut dirs = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&vendor) {
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let has_cudart = std::fs::read_dir(&dir).map(|mut files| {
+                files.any(|e| {
+                    e.ok()
+                        .and_then(|e| e.file_name().into_string().ok())
+                        .map(|n| n.to_lowercase().starts_with("cudart64"))
+                        .unwrap_or(false)
+                })
+            });
+            if matches!(has_cudart, Ok(true)) {
+                dirs.push(dir);
+            }
+        }
+    }
+    dirs
+}
+
+/// Discover a self-managed local model: the newest LM Studio-bundled `llama-server.exe`
+/// plus a Qwen GGUF. `None` if either is missing (we then fall back to the config endpoint).
+fn discover_local_model() -> Option<LocalModelConfig> {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()?;
+    let home = PathBuf::from(home);
+    let server_bin = newest_named(
+        &home.join(".lmstudio/extensions/backends"),
+        "llama-server.exe",
+    )?;
+    let model_gguf = find_qwen_gguf(&home.join(".lmstudio/models"))?;
+    Some(LocalModelConfig {
+        server_bin,
+        model_gguf,
+        port: LOCAL_MODEL_PORT,
+        ctx_size: None,
+        gpu_layers: Some("all".into()),
+        extra_path_dirs: cuda_vendor_dirs(&home),
+    })
+}
+
+fn fallback_endpoint(config: &Config) -> String {
+    config
+        .model
+        .providers
+        .iter()
+        .find(|p| p.id == config.model.default)
+        .map(|p| p.endpoint.clone())
+        .unwrap_or_else(|| "http://127.0.0.1:8080".to_owned())
+}
+
 fn main() {
     let config = load_config();
     let components = build_component_registry(&config);
+
+    // Self-managed local model (design: "local Qwen through llama.cpp"), isolated from LM
+    // Studio. Spawn our own llama-server; if none is discovered, fall back to the config
+    // endpoint. The 35B GGUF takes tens of seconds to load — readiness is polled in setup.
+    let discovered = discover_local_model();
+    let is_local = discovered.is_some();
+    let model_ready = Arc::new(AtomicBool::new(false));
+    let (model_server, model_endpoint, model_label) = match &discovered {
+        Some(cfg) => {
+            let label = format!(
+                "{} (本地)",
+                cfg.model_gguf
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("local")
+            );
+            match LocalModelServer::spawn(cfg) {
+                Ok(server) => {
+                    let endpoint = server.endpoint();
+                    (Some(server), endpoint, label)
+                }
+                Err(error) => {
+                    eprintln!("local llama-server spawn failed: {error}");
+                    (
+                        None,
+                        fallback_endpoint(&config),
+                        format!("{label} · 启动失败"),
+                    )
+                }
+            }
+        }
+        None => (
+            None,
+            fallback_endpoint(&config),
+            "未发现本地模型".to_owned(),
+        ),
+    };
+
+    let ready_setup = model_ready.clone();
+    let endpoint_setup = model_endpoint.clone();
+
     tauri::Builder::default()
         .manage(AppState {
             config,
             session: Mutex::new(None),
             emitted: Mutex::new(0),
             components,
+            model_server: Mutex::new(model_server),
+            model_endpoint,
+            model_label,
+            model_ready,
+        })
+        .setup(move |_app| {
+            // Poll /health in the background so the window shows immediately while the model
+            // loads. With no local server, treat the (external) endpoint as already ready.
+            tauri::async_runtime::spawn(async move {
+                let ready = if is_local {
+                    agent_runtime::wait_until_ready(&endpoint_setup, Duration::from_secs(300)).await
+                } else {
+                    true
+                };
+                ready_setup.store(ready, Ordering::Relaxed);
+            });
+            Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             start_task,
@@ -316,7 +498,8 @@ fn main() {
             deny,
             cancel,
             list_components,
-            list_providers
+            list_providers,
+            model_status
         ])
         .run(tauri::generate_context!())
         .expect("failed to launch the desktop agent");

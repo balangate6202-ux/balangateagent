@@ -179,11 +179,20 @@ async fn serves_an_approval_round_trip() {
         &first[0],
         ServerEvent::ToolStatus { decision, .. } if decision == "needs_approval"
     ));
-    assert!(matches!(&first[1], ServerEvent::ApprovalRequest { .. }));
+    // The approval request carries the awaiting call's id (= the scripted call id "c1").
+    assert!(matches!(
+        &first[1],
+        ServerEvent::ApprovalRequest { approval_id, .. } if approval_id == "c1"
+    ));
 
-    // Approve -> expect executed_after_approval + Result.
+    // Approve with the matching id -> expect executed_after_approval + Result.
     client_writer
-        .write_all(&encode(&ClientRequest::Approve).unwrap())
+        .write_all(
+            &encode(&ClientRequest::Approve {
+                approval_id: "c1".into(),
+            })
+            .unwrap(),
+        )
         .await
         .unwrap();
     let second = collect_until_terminal(&mut client_reader).await;
@@ -192,6 +201,59 @@ async fn serves_an_approval_round_trip() {
         ServerEvent::ToolStatus { decision, .. } if decision == "executed_after_approval"
     )));
     assert!(matches!(second.last().unwrap(), ServerEvent::Result { .. }));
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn approve_with_a_mismatched_id_is_rejected_and_nothing_executes() {
+    let (client, server) = tokio::io::duplex(8192);
+    let (server_reader, server_writer) = tokio::io::split(server);
+    let (mut client_reader, mut client_writer) = tokio::io::split(client);
+    let model = ScriptedModel::new(vec![
+        AssistantTurn::tool_call("c1", "send_email", r#"{"to":"ops"}"#),
+        AssistantTurn::message("Email sent."),
+    ]);
+    let session = AgentSession::new(model, registry(), OkExecutor);
+    let handle = tokio::spawn(serve(server_reader, server_writer, session));
+
+    client_writer
+        .write_all(
+            &encode(&ClientRequest::StartTask {
+                task: "email".into(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let first = collect_events(&mut client_reader, 2).await;
+    assert!(matches!(
+        &first[1],
+        ServerEvent::ApprovalRequest { approval_id, .. } if approval_id == "c1"
+    ));
+
+    // Approve with the WRONG id -> rejected with an error, and nothing executes.
+    client_writer
+        .write_all(
+            &encode(&ClientRequest::Approve {
+                approval_id: "WRONG".into(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let events = collect_until_terminal(&mut client_reader).await;
+    assert!(matches!(
+        events.last().unwrap(),
+        ServerEvent::Error { message } if message.contains("approval")
+    ));
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        ServerEvent::ToolStatus { decision, .. } if decision == "executed_after_approval"
+    )));
+
+    // Disconnect so the server loop ends.
+    drop(client_writer);
+    drop(client_reader);
     handle.await.unwrap().unwrap();
 }
 

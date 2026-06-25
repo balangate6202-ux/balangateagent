@@ -13,9 +13,18 @@ use serde_json::Value;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientRequest {
-    StartTask { task: String },
-    Approve,
-    Deny { reason: String },
+    StartTask {
+        task: String,
+    },
+    /// Authorize the pending approval-gated call. `approval_id` must equal the id of the
+    /// call currently awaiting approval, or the request is rejected (no execution).
+    Approve {
+        approval_id: String,
+    },
+    Deny {
+        approval_id: String,
+        reason: String,
+    },
     Cancel,
 }
 
@@ -25,15 +34,18 @@ pub enum ClientRequest {
 pub enum ServerEvent {
     /// A streamed chunk of model output.
     Token { text: String },
-    /// A tool call was gated/executed; mirrors a `DispatchRecord`.
+    /// A tool call was gated/executed; mirrors a `DispatchRecord`. `call_id` uniquely
+    /// identifies this invocation so a canvas can key one node per call (trace fidelity).
     ToolStatus {
+        call_id: String,
         tool: String,
         action: String,
         decision: String,
         detail: String,
     },
-    /// A tool call needs human approval; carries the approval card payload.
-    ApprovalRequest { card: Value },
+    /// A tool call needs human approval; carries the approval card payload and the
+    /// `approval_id` (= the awaiting call's id) that `Approve`/`Deny` must echo back.
+    ApprovalRequest { approval_id: String, card: Value },
     /// A human-readable log line.
     Log { level: String, message: String },
     /// The task finished with a final response, carrying the objective completion
@@ -120,6 +132,7 @@ mod tests {
     #[test]
     fn event_round_trips_through_a_frame() {
         let message = ServerEvent::ApprovalRequest {
+            approval_id: "c1".into(),
             card: json!({"tool": "n8n", "risk": "L3"}),
         };
         let frame = encode(&message).unwrap();
@@ -131,7 +144,10 @@ mod tests {
 
     #[test]
     fn a_partial_frame_yields_none_until_complete() {
-        let frame = encode(&ClientRequest::Approve).unwrap();
+        let frame = encode(&ClientRequest::Approve {
+            approval_id: "c1".into(),
+        })
+        .unwrap();
         let (head, tail) = frame.split_at(3);
         let mut decoder = FrameDecoder::new();
         decoder.push(head);
@@ -139,7 +155,9 @@ mod tests {
         decoder.push(tail);
         assert_eq!(
             decoder.next_frame::<ClientRequest>().unwrap(),
-            Some(ClientRequest::Approve)
+            Some(ClientRequest::Approve {
+                approval_id: "c1".into()
+            })
         );
     }
 

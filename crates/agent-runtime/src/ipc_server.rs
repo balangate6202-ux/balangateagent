@@ -49,10 +49,21 @@ where
             ClientRequest::StartTask { task } => {
                 drive_with_tokens(&mut writer, &mut token_rx, session.start(&task)).await?
             }
-            ClientRequest::Approve => {
+            ClientRequest::Approve { approval_id } => {
+                if session.pending_approval_id().as_deref() != Some(&approval_id) {
+                    write_event(&mut writer, &stale_approval()).await?;
+                    continue;
+                }
                 drive_with_tokens(&mut writer, &mut token_rx, session.approve()).await?
             }
-            ClientRequest::Deny { reason } => {
+            ClientRequest::Deny {
+                approval_id,
+                reason,
+            } => {
+                if session.pending_approval_id().as_deref() != Some(&approval_id) {
+                    write_event(&mut writer, &stale_approval()).await?;
+                    continue;
+                }
                 drive_with_tokens(&mut writer, &mut token_rx, session.deny(&reason)).await?
             }
             ClientRequest::Cancel => {
@@ -176,6 +187,7 @@ where
         write_event(
             writer,
             &ServerEvent::ToolStatus {
+                call_id: record.call_id.clone(),
                 tool: record.tool.clone(),
                 action: record.action.clone(),
                 decision: record.decision.clone(),
@@ -199,9 +211,17 @@ where
             Ok(true)
         }
         AgentOutcome::AwaitingApproval { card, .. } => {
+            // approval_id = the awaiting call's id, recorded on the `needs_approval` entry.
+            let approval_id = audit
+                .iter()
+                .rev()
+                .find(|record| record.decision == "needs_approval")
+                .map(|record| record.call_id.clone())
+                .unwrap_or_default();
             write_event(
                 writer,
                 &ServerEvent::ApprovalRequest {
+                    approval_id,
                     card: card_to_value(card),
                 },
             )
@@ -218,6 +238,14 @@ where
             .await?;
             Ok(true)
         }
+    }
+}
+
+/// The error event written when an `Approve`/`Deny` carries an id that does not match
+/// the call currently awaiting approval — the request is rejected and nothing executes.
+fn stale_approval() -> ServerEvent {
+    ServerEvent::Error {
+        message: "stale or mismatched approval id".to_owned(),
     }
 }
 

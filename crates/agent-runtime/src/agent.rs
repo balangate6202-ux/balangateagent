@@ -25,6 +25,11 @@ const MAX_TURNS: u32 = 12;
 /// One entry in the task audit trail: what the model tried and what the gate decided.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DispatchRecord {
+    /// The originating tool-call id — uniquely identifies this invocation, so a canvas
+    /// can key one node per call. `serde(default)` keeps older checkpoints (which lacked
+    /// the field) deserializable.
+    #[serde(default)]
+    pub call_id: String,
     pub tool: String,
     pub action: String,
     pub decision: String,
@@ -269,6 +274,17 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
         &self.audit
     }
 
+    /// The id of the call currently awaiting approval, if the session is paused for one.
+    /// `Approve`/`Deny` must echo this id back; the IPC layer rejects a mismatch so a
+    /// stale or duplicated approval cannot authorize a different action.
+    pub fn pending_approval_id(&self) -> Option<String> {
+        if self.state == TaskState::AwaitingApproval {
+            self.pending.front().map(|call| call.id.clone())
+        } else {
+            None
+        }
+    }
+
     /// Begin the task and run until the first pause or terminal state.
     pub async fn start(&mut self, task: &str) -> Result<AgentOutcome> {
         if self.state != TaskState::Planning {
@@ -320,6 +336,7 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
             .ok_or_else(|| anyhow::anyhow!("approval state has no pending call"))?;
         let (tool, action) = self.tool_action(&call);
         self.audit.push(DispatchRecord {
+            call_id: call.id.clone(),
             tool,
             action,
             decision: "denied_by_approver".into(),
@@ -345,6 +362,7 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
                     self.pending.pop_front();
                     let (tool, action) = self.tool_action(&call);
                     self.audit.push(DispatchRecord {
+                        call_id: call.id.clone(),
                         tool,
                         action,
                         decision: "skipped_replay".into(),
@@ -384,6 +402,7 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
                 if let Dispatch::NeedsApproval { card } = dispatch {
                     let (tool, action) = self.tool_action(&call);
                     self.audit.push(DispatchRecord {
+                        call_id: call.id.clone(),
                         tool,
                         action,
                         decision: "needs_approval".into(),
@@ -517,6 +536,7 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
             self.executed_call_ids.push(call_id.to_owned());
         }
         self.audit.push(DispatchRecord {
+            call_id: call_id.to_owned(),
             tool: tool.clone(),
             action: action.clone(),
             decision: decision.into(),
@@ -526,6 +546,7 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
         if !findings.is_empty() {
             let kinds: Vec<&str> = findings.iter().map(|f| f.kind.as_str()).collect();
             self.audit.push(DispatchRecord {
+                call_id: call_id.to_owned(),
                 tool,
                 action,
                 decision: "injection_flagged".into(),

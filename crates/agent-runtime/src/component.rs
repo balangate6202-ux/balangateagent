@@ -19,6 +19,9 @@ pub struct Port {
 }
 
 /// 构件的自描述规约——**描述层**。无 risk / capability / 门控字段(红线:类型上即排除)。
+/// 参数 schema(Delphi 参数面)在 v1 由所绑定的 `ToolSpec.parameters_schema` 提供,不在此
+/// 重复(避免描述层引入 `serde_json::Value` 而破坏本结构的 `Eq`);Plan B 渲染参数面时按
+/// 构件 id 从注册表/ToolSpec 取 schema。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComponentSpec {
     /// 学件:能做什么 / 何时适用 / 可否复用(自由文本)。

@@ -20,14 +20,21 @@ pub struct WorkflowNode {
 }
 
 /// 节点的内核风险 = 其构件风险的最高级(仍由内核算,自描述无法影响)。
-/// 无构件(退化节点)按最低 L1 处理。
+/// **Fail-closed**:无构件、或引用了注册表里不存在的构件,一律按最危险 L3 处理
+/// ——与策略门对"未知能力"的判定一致,避免缺构件/拼错 id 被静默放行。
 pub fn node_risk(node: &WorkflowNode, registry: &ComponentRegistry) -> RiskLevel {
+    if node.component_ids.is_empty() {
+        return RiskLevel::L3;
+    }
     node.component_ids
         .iter()
-        .filter_map(|id| registry.get(id))
-        .map(|component| component.risk())
+        .map(|id| {
+            registry
+                .get(id)
+                .map_or(RiskLevel::L3, |component| component.risk())
+        })
         .max_by_key(|risk| risk.as_u8())
-        .unwrap_or(RiskLevel::L1)
+        .unwrap_or(RiskLevel::L3)
 }
 
 /// 控制节点:节点级构造(非构件),纯编排、无 capability、无副作用 → 不过策略门。
@@ -102,18 +109,27 @@ pub fn gate_node(
     registry: &ComponentRegistry,
     workspace: Option<&Path>,
 ) -> PolicyDecision {
+    // Fail-closed:无构件的节点不得静默放行。
+    if node.component_ids.is_empty() {
+        return PolicyDecision::RequireApproval {
+            risk: RiskLevel::L3,
+            reasons: vec!["node has no components".into()],
+        };
+    }
     let mut worst = PolicyDecision::Allow {
         risk: RiskLevel::L1,
     };
     for id in &node.component_ids {
-        let Some(component) = registry.get(id) else {
-            continue;
-        };
+        // 缺失构件 = 未知能力:capability 取 None,策略门据此判 L3(fail-closed),
+        // 不能因 id 拼错/未加载就跳过该构件而放行。
+        let capability = registry
+            .get(id)
+            .and_then(|component| component.capability());
         let mut invocation = ToolInvocation::new(node.id.clone(), "run", node.params.clone());
         if let Some(workspace) = workspace {
             invocation = invocation.within_workspace(workspace);
         }
-        let decision = evaluate_invocation(&invocation, component.capability());
+        let decision = evaluate_invocation(&invocation, capability);
         worst = more_restrictive(worst, decision);
     }
     worst
@@ -127,8 +143,42 @@ fn rank(decision: &PolicyDecision) -> u8 {
     }
 }
 
+fn max_risk(a: RiskLevel, b: RiskLevel) -> RiskLevel {
+    if b.as_u8() > a.as_u8() { b } else { a }
+}
+
+/// 取两个裁决里更严的一个。同为 RequireApproval 时合并 reasons(多构件节点的审批卡
+/// 应汇总各构件的原因,而非只保留最后一个)。
 fn more_restrictive(a: PolicyDecision, b: PolicyDecision) -> PolicyDecision {
-    if rank(&b) >= rank(&a) { b } else { a }
+    use std::cmp::Ordering;
+    match rank(&a).cmp(&rank(&b)) {
+        Ordering::Less => b,
+        Ordering::Greater => a,
+        Ordering::Equal => match (a, b) {
+            (
+                PolicyDecision::RequireApproval {
+                    risk: ra,
+                    reasons: mut ra_reasons,
+                },
+                PolicyDecision::RequireApproval {
+                    risk: rb,
+                    reasons: rb_reasons,
+                },
+            ) => {
+                ra_reasons.extend(rb_reasons);
+                PolicyDecision::RequireApproval {
+                    risk: max_risk(ra, rb),
+                    reasons: ra_reasons,
+                }
+            }
+            (PolicyDecision::Allow { risk: ra }, PolicyDecision::Allow { risk: rb }) => {
+                PolicyDecision::Allow {
+                    risk: max_risk(ra, rb),
+                }
+            }
+            (a, _) => a,
+        },
+    }
 }
 
 #[cfg(test)]

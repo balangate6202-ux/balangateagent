@@ -49,6 +49,40 @@ fn replaying_a_loaded_graph_re_gates_every_node() {
 }
 
 #[test]
+fn a_node_with_no_components_fails_closed() {
+    let registry = registry();
+    let node = WorkflowNode {
+        id: "empty".into(),
+        title: "空节点".into(),
+        component_ids: vec![],
+        params: json!({}),
+        position: (0.0, 0.0),
+    };
+    // 无构件不得静默放行。
+    assert!(matches!(
+        gate_node(&node, &registry, None),
+        PolicyDecision::RequireApproval { .. }
+    ));
+}
+
+#[test]
+fn a_node_referencing_a_missing_component_fails_closed() {
+    let registry = registry();
+    let node = WorkflowNode {
+        id: "n".into(),
+        title: "缺构件".into(),
+        component_ids: vec!["does_not_exist".into()],
+        params: json!({}),
+        position: (0.0, 0.0),
+    };
+    // 拼错/未加载的构件 = 未知能力 → 必审批。
+    assert!(matches!(
+        gate_node(&node, &registry, None),
+        PolicyDecision::RequireApproval { .. }
+    ));
+}
+
+#[test]
 fn each_loop_iteration_re_gates_the_body_node() {
     let registry = registry();
     let node = external_graph().nodes.remove(0); // L3 外发节点

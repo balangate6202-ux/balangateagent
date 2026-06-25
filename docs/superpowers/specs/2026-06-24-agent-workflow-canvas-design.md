@@ -33,7 +33,8 @@ ComfyUI/n8n 给不了这个:它们的架构里 agent 不是一等公民,也没�
 ## 非目标(各自后续独立 spec)
 
 - **协作视图**(私聊/群聊/工作圈 IM + 委派树可视化):后端已就绪,UI 是另一个大子项目 → v1 仅导航占位入口。
-- **技能管理 / MCP 管理**的完整增删改后台:v1 中技能/MCP 仅作为"画布上的节点"被使用,不做管理界面 → 导航占位。
+- **技能管理 / MCP 管理**的完整增删改后台:v1 中技能/MCP 仅作为"画布上的构件/节点"被使用,不做管理界面 → 导航占位。
+- **学件式语义检索 / 构件市场**(按规约自动匹配、推荐、复用构件):v1 仅做构件规约 + 注册表 + 静态组合(人/agent 从已注册构件里选);语义可匹配规约与"构件市场"另立 spec。
 - **图作为规格(graph-as-spec)/ 确定性数据流引擎(typed edges 传数据)**:不进首版(见执行模型)。
 - 企业级多租户 / SSO / 集中审计。
 
@@ -49,10 +50,12 @@ v1 采用 **graph-as-trace**:agent 用对话/`TaskPlan` 驱动,画布**可视化
 1. **应用壳**:左侧图标导航(对话/工作流/协作/技能/MCP/设置)+ 中英文(中文默认)+ 设置(模型/API 选择,本地/云)。
 2. **工作流画布(核心)**:LiteGraph 画布 + 对话停靠区,主链路如上。
 3. **对话视图**:轻量单 agent 聊天(IM 气泡,流式),给不需建图的快速任务。
-4. **节点类型(首版)**:fs / shell / web / 技能 / MCP / n8n / 子agent(全复用)+ 控制节点(分支/循环/合并,唯一全新)。
-5. **B 的三个口子**:H1 序列化(做)/ H2 可加载(留接口)/ H3 复跑必重过门(设计即保证 + 测试)。
+4. **构件层(打地基)**:构件规约 schema(自描述:capability→risk / 类型化端口 / 参数 / 适用描述)+ 构件注册表(汇集 ToolSpec/skill/MCP)+ **节点 = 一个或多个构件组合**。
+5. **节点类型(首版)**:fs / shell / web / 技能 / MCP / n8n / 子agent(全复用)+ 控制节点(分支/循环/合并,唯一全新)。
+6. **视图合一**:工作流视图 = 对话停靠区 + 画布(对话驱动,保留手动设置);轻量「对话」入口独立保留给不建图的快速问答。
+7. **B 的三个口子**:H1 序列化(做)/ H2 可加载(留接口)/ H3 复跑必重过门(设计即保证 + 测试)。
 
-**不纳入:** 协作 IM / 技能·MCP 管理后台 / 确定性数据流引擎(见非目标)。
+**不纳入:** 协作 IM / 技能·MCP 管理后台 / 学件式语义检索·构件市场 / 确定性数据流引擎(见非目标)。
 
 ## 分层架构
 
@@ -73,30 +76,48 @@ UI 与画布层**无任何执行权**;一切落到 ③→④,与单 agent 路径
 
 ## 节点模型(node = 安全内核能力单元)
 
+**节点 = 一个或多个构件(Component)组合。** 构件才是原子的、可复用、自描述的能力单元;单构件 = 最简节点,`skill`(打包工具子集)本质已是"多构件组合的节点"。
+
 ```
+Component {            // 构件:原子能力单元(规约融合 学件 + Delphi + ComfyUI)
+  id, kind,            // tool | skill | mcp | n8n | subagent
+  capability_ref,      // 指向内核原语:ToolSpec.function_name / skill id / mcp tool / n8n workflow / grant 模板
+  risk,                // = evaluate_invocation 按 ConnectorCapability 算出;UI/agent/作者均不可改
+  ports{in[], out[]},  // 类型化端口(ComfyUI)
+  params_schema,       // published 属性(Delphi)= parameters_schema
+  applicability,       // 适用描述/关键字(学件:供检索匹配;v1 仅写全,语义检索另立 spec)
+}
+
 Node {
-  id, type, title,
-  capability_ref,   // 指向内核原语:ToolSpec.function_name / skill id / mcp tool / n8n workflow / grant 模板
-  risk,             // = evaluate_invocation 按 ConnectorCapability 算出;UI/agent/作者均不可改
-  inputs/outputs,   // 端口(trace:连线表因果/顺序,不传数据)
-  params,           // JSON,匹配该工具 parameters_schema
-  state,            // 见下方状态机
-  evidence,         // Done 时的 executed_actions(审计派生)
+  id, title,
+  components: [Component],  // 一个或多个构件
+  risk,                     // = max(components.risk);仍由内核算、不可声明
+  params,                   // 各构件参数实例(匹配其 params_schema)
+  state,                    // 见下方状态机
+  evidence,                 // Done 时的 executed_actions(审计派生)
 }
 ```
 
-**核心不变量:`risk` 由内核计算,任何人不可声明。** 若 risk 能被 agent 或节点作者标注,"不跑偏"即破——出错/恶意的 agent 可把一个 L3 外发节点标成 L0 自动流。risk = `evaluate_invocation` 对该 capability 的客观裁决,是节点级不跑偏的根。
+**核心不变量:`risk` 由内核计算,任何人不可声明。** 若 risk 能被 agent 或构件作者标注,"不跑偏"即破——出错/恶意的 agent 可把一个 L3 外发构件标成 L0 自动流。risk = `evaluate_invocation` 对该 capability 的客观裁决,是节点级不跑偏的根;节点 risk 取其构件的最高级。
 
-### 节点类型 ↔ 内核原语(全复用,除控制节点)
+### 构件规约融合三家(打地基,语义检索另立 spec)
 
-| 节点类型 | 内核原语 | 风险/门控 |
+- **周志华「学件」** → 构件带**自描述、可机器匹配的规约**(能干什么 / 何时适用),支撑"按任务检索、匹配、复用"而不必懂其内部。v1 先把规约写全(`applicability` + 能力 + 端口);**学件式语义检索 / 构件市场**另立 spec。
+- **Delphi 构件** → 封装:published 属性(= 参数 `params_schema`)、事件、自包含、可内省。
+- **ComfyUI 构件** → 类型化端口 + 参数控件 + 连线组合。
+
+映射现有内核:构件 ≈ 增强版 `ToolSpec`(加 `applicability` + 端口);`skill` ≈ 多构件组合节点;**构件注册表** v1 由 `ToolSpec` / `skill` / `mcp` 目录汇集。
+
+### 构件 / 节点类型 ↔ 内核原语(全复用,除控制节点)
+
+| 类型 | 内核原语 | 风险/门控 |
 | --- | --- | --- |
-| fs / shell / web 工具 | `ToolSpec` + `ConnectorCapability` | 由 capability 算 risk,过策略门 |
-| 技能 | `skill` manifest(校验和 + 工具子集授权) | 子集内各工具各自过门 |
-| MCP | `mcp` 本地能力目录 + stdio/HTTP 传输 | 能力来自本地目录,过门;参数过 egress 扫描 |
-| n8n 工作流 | `n8n_executor` | 外发 → L3 审批 |
-| 子 agent | `delegation` grant(收窄 + 级联 + live-status) | 签发本身过策略评估;近 L3 需人工确认 |
-| **控制(分支/循环/合并)** | **新增**:纯编排、无 capability、无副作用 | **不过门**(无副作用),但循环必须有上界 |
+| fs / shell / web 构件 | `ToolSpec` + `ConnectorCapability` | 由 capability 算 risk,过策略门 |
+| 技能(= 多构件节点) | `skill` manifest(校验和 + 工具子集授权) | 子集内各构件各自过门 |
+| MCP 构件 | `mcp` 本地能力目录 + stdio/HTTP 传输 | 能力来自本地目录,过门;参数过 egress 扫描 |
+| n8n 工作流构件 | `n8n_executor` | 外发 → L3 审批 |
+| 子 agent 构件 | `delegation` grant(收窄 + 级联 + live-status) | 签发本身过策略评估;近 L3 需人工确认 |
+| **控制(分支/循环/合并)** | **新增**:节点级构造(非构件),纯编排、无 capability、无副作用 | **不过门**(无副作用),但循环必须有上界 |
 
 ### 节点状态机(与后端 `StepStatus`/`TaskState` 完整对齐)
 
@@ -166,15 +187,17 @@ Pending ──▶ Running ──▶ Done
 - **Rust(主战场)**:
   - 节点 → capability 映射走现有 `evaluate_invocation` 门测试。
   - **新增**:控制节点迭代有界(无界循环被拒);**H3 复跑重门控**(载入含 L3 节点的图,复跑断言必 `RequireApproval`);**补丁③ 循环重门控**(循环体内 L3 节点每圈断言重新 `RequireApproval`,不被首圈审批偷渡)。
-  - `WorkflowGraph` 序列化 round-trip(H1)。
+  - `WorkflowGraph` 序列化 round-trip(H1);**构件规约 schema round-trip + 节点=多构件组合**(node.risk = 各构件最高级)。
 - **前端**:textContent/默认转义不变量(模型字符串不进 innerHTML);从 `ServerEvent` 渲染节点状态。headless 环境难做 e2e,以 Rust 契约测试 + 手验为主。
 
 任一安全测试不过(risk 可被声明 / 控制节点无界 / 循环或复跑旁路门控 / 模型字符串进 innerHTML),不进入下一步;所有模糊判定 fail-closed。
 
 ## 未决问题(实现前定清)
 
-- **WorkflowGraph 与 TaskPlan 的边界**:画布坐标/`capability_ref` 是放进 `TaskPlan`(扩展现有结构)还是独立的画布层(引用 `TaskPlan` 的 step id)?倾向后者(画布层独立,不污染 autonomy 的纯逻辑),实现前定。
-- **对话视图与工作流视图是否合一**:graph-as-trace 下"对话驱动画布",二者可合成一个视图(对话停靠 + 画布);v1 暂定独立两个导航项(对话=轻量快速、工作流=建图),首版后按手感再评。
+- **WorkflowGraph / 构件注册表 与 TaskPlan 的边界**:画布坐标 + 构件组合 + 构件规约放进 `TaskPlan`(扩展现有结构)还是独立的画布/构件层(引用 `TaskPlan` 的 step id)?倾向后者(画布层 + 构件注册表独立,不污染 autonomy 的纯逻辑),实现前定。
+- **构件规约的 `applicability` 字段形态**:v1 用自由文本 + 关键字(供人/模型读),还是预留结构化槽位(为将来学件式语义检索铺路)?倾向"自由文本 + 关键字",但字段位置预留,实现前定。
+
+(已定)**视图合一**:工作流视图 = 对话停靠 + 画布(对话驱动,保留手动设置);轻量「对话」入口独立保留。
 
 ## 第一里程碑
 

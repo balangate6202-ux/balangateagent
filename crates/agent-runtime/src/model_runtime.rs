@@ -114,17 +114,38 @@ impl LocalModelServer {
     }
 }
 
-/// 轮询 `<endpoint>/health` 直到返回成功(模型加载完成)或超时。返回是否就绪。
-/// 供没有 reqwest 依赖的上层(如 Tauri app)直接调用。
+/// 轮询直到模型**真正可服务**或超时。返回是否就绪。供没有 reqwest 依赖的上层(如 Tauri app)调用。
+///
+/// 两阶段:`/health` 200(权重加载完)后,`/health` 可能先于推理 slot 就绪返回成功,导致紧接的
+/// 补全请求收到 503 "Loading model"。因此再探一发最小补全,**200 才算就绪**,消除这个竞态。
 pub async fn wait_until_ready(endpoint: &str, timeout: Duration) -> bool {
-    let url = format!("{endpoint}/health");
+    let health = format!("{endpoint}/health");
+    let completions = format!("{endpoint}/v1/chat/completions");
     let client = reqwest::Client::builder()
         .no_proxy()
         .build()
         .expect("health client builds");
     let deadline = Instant::now() + timeout;
+    // Phase 1: weights loaded (/health succeeds).
     loop {
-        if let Ok(response) = client.get(&url).send().await
+        if let Ok(response) = client.get(&health).send().await
+            && response.status().is_success()
+        {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    // Phase 2: completions actually serve (slots ready) — retry past transient 503s.
+    let probe = serde_json::json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 1,
+        "stream": false,
+    });
+    loop {
+        if let Ok(response) = client.post(&completions).json(&probe).send().await
             && response.status().is_success()
         {
             return true;

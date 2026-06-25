@@ -17,9 +17,9 @@ use std::time::Duration;
 
 use agent_core::{ApprovalCard, ConnectorCapability};
 use agent_runtime::{
-    component_views, AgentOutcome, AgentSession, ChatMessage, ComponentRegistry, ComponentView,
-    CompositeExecutor, Config, LlamaProvider, LocalModelConfig, LocalModelServer, Model,
-    ShellExecutor, TokenSink, ToolRegistry, ToolSpec, WorkspaceExecutor,
+    component_views, AgentOutcome, AgentSession, ComponentRegistry, ComponentView,
+    CompositeExecutor, Config, LlamaProvider, LocalModelConfig, LocalModelServer, ShellExecutor,
+    TokenSink, ToolExecutor, ToolRegistry, ToolSpec, WorkspaceExecutor,
 };
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, State};
@@ -67,23 +67,89 @@ fn model_status(state: State<'_, AppState>) -> Value {
     })
 }
 
-/// 对话视图:直连模型的一问一答(无工具循环、无审批)。工具/节点图/审批走「工作流」。
+/// 本地时钟工具:返回当前系统日期时间。纯只读、L1,模型可自动调用(答"今天几号/星期几")。
+struct ClockExecutor;
+
+impl ToolExecutor for ClockExecutor {
+    async fn execute(&self, _tool: &str, _action: &str, _parameters: &Value) -> Result<Value, String> {
+        let now = chrono::Local::now();
+        Ok(json!({
+            "iso": now.to_rfc3339(),
+            "date": now.format("%Y-%m-%d").to_string(),
+            "time": now.format("%H:%M:%S").to_string(),
+            "weekday": now.format("%A").to_string(),
+        }))
+    }
+}
+
+/// 对话用的**只读**工具集:取日期 + 读/列/搜工作区文件。不含写入/Shell(那些走「工作流」+ 审批),
+/// 因此全是 L1,agent 循环会自动执行、无需打断用户。
+fn build_chat_registry(root: &str) -> ToolRegistry {
+    let read_only = Some(ConnectorCapability::read_only());
+    let mut registry = ToolRegistry::with_workspace(root);
+    registry
+        .register(ToolSpec {
+            function_name: "get_current_date".into(),
+            tool: "clock".into(),
+            action: "now".into(),
+            description: "获取当前系统日期、时间和星期。回答与今天日期/星期相关的问题时使用。".into(),
+            capability: read_only,
+            uses_workspace: false,
+            parameters_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
+        })
+        .register(ToolSpec {
+            function_name: "list_files".into(),
+            tool: "fs".into(),
+            action: "list".into(),
+            description: "List every file in the workspace.".into(),
+            capability: read_only,
+            uses_workspace: false,
+            parameters_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
+        })
+        .register(ToolSpec {
+            function_name: "read_file".into(),
+            tool: "fs".into(),
+            action: "read".into(),
+            description: "Read a workspace file by relative path.".into(),
+            capability: read_only,
+            uses_workspace: true,
+            parameters_schema: json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}),
+        })
+        .register(ToolSpec {
+            function_name: "search_text".into(),
+            tool: "fs".into(),
+            action: "search".into(),
+            description: "Find files whose contents contain a substring.".into(),
+            capability: read_only,
+            uses_workspace: false,
+            parameters_schema: json!({"type":"object","properties":{"needle":{"type":"string"}},"required":["needle"],"additionalProperties":false}),
+        });
+    registry
+}
+
+/// 对话视图:**只读工具 agent**(自动用 取日期 / 读文件 / [后续]联网搜索 等只读工具作答)。
+/// 全是 L1,循环自动跑完不打断;写入/Shell 等危险操作不在此暴露,走「工作流」+ 审批。
 #[tauri::command]
 async fn chat(state: State<'_, AppState>, message: String) -> Result<String, String> {
-    let mut provider = LlamaProvider::new(&state.model_endpoint, &state.model_label, 0.3);
-    let messages = vec![
-        ChatMessage::new(
-            "system",
-            "你是一个有帮助的助手,直接、简洁地用中文回答用户的问题。",
-        ),
-        ChatMessage::new("user", &message),
-    ];
-    // 不给工具(空数组),模型只作答;读 content(Qwen 把答案放 content,思考放 reasoning)。
-    let turn = provider
-        .complete(&messages, &serde_json::json!([]))
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(turn.content.unwrap_or_default())
+    // 就绪门控:模型未真正就绪(权重加载或 slots 未起)时直接提示,避免 503 "Loading model"。
+    if !state.model_ready.load(Ordering::Relaxed) {
+        return Ok("模型还在加载中,请稍候几秒再发送。".into());
+    }
+    let root = state.config.workspace.root.clone();
+    let model = LlamaProvider::new(&state.model_endpoint, &state.model_label, 0.3);
+    let executor = CompositeExecutor::new()
+        .route("fs", WorkspaceExecutor::new(&root).map_err(|e| e.to_string())?)
+        .route("clock", ClockExecutor);
+    let mut session = AgentSession::new(model, build_chat_registry(&root), executor);
+    session.set_streaming(false);
+    match session.start(&message).await.map_err(|e| e.to_string())? {
+        AgentOutcome::Responded { response, .. } => Ok(response),
+        // 只读工具不会触发审批;万一出现,引导用户去工作流执行有副作用的操作。
+        AgentOutcome::AwaitingApproval { .. } => {
+            Ok("这个请求需要有副作用的操作,请在「工作流」视图中执行(那里有逐节点审批)。".into())
+        }
+        AgentOutcome::Failed { reason, .. } => Err(reason),
+    }
 }
 
 /// Read-only: the component palette (each component's id/kind/kernel-risk/description).

@@ -411,25 +411,61 @@ fn cuda_vendor_dirs(home: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// Discover a self-managed local model: the newest LM Studio-bundled `llama-server.exe`
-/// plus a Qwen GGUF. `None` if either is missing (we then fall back to the config endpoint).
+/// The app's OWN self-contained runtime/model home: `%LOCALAPPDATA%\DesktopAgent`.
+/// `runtime/llama-server.exe` (+ its CUDA DLLs alongside) and `models/*.gguf` live here,
+/// downloaded/managed by the app — no dependency on any other program (e.g. LM Studio).
+fn app_data_dir() -> Option<PathBuf> {
+    std::env::var("LOCALAPPDATA")
+        .ok()
+        .map(|p| PathBuf::from(p).join("DesktopAgent"))
+}
+
+/// Discover the local model runtime. **Prefers the app's own bundled `llama-server` + GGUF**
+/// (fully self-contained); only falls back to an LM Studio-bundled copy if the app's own
+/// runtime is absent, so existing machines keep working until the model is bundled too.
+/// `None` if neither a binary nor a model can be found (we then use the config endpoint).
 fn discover_local_model() -> Option<LocalModelConfig> {
     let home = std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
-        .ok()?;
-    let home = PathBuf::from(home);
-    let server_bin = newest_named(
-        &home.join(".lmstudio/extensions/backends"),
-        "llama-server.exe",
-    )?;
-    let model_gguf = find_qwen_gguf(&home.join(".lmstudio/models"))?;
+        .ok()
+        .map(PathBuf::from);
+
+    // 1) The app's own runtime (preferred — independent of LM Studio).
+    let own_bin = app_data_dir()
+        .map(|d| d.join("runtime").join("llama-server.exe"))
+        .filter(|p| p.exists());
+    let own_model = app_data_dir().and_then(|d| find_qwen_gguf(&d.join("models")));
+
+    // 2) LM Studio fallback (legacy; used only when the app's own copy is missing).
+    let lm_bin = home
+        .as_ref()
+        .and_then(|h| newest_named(&h.join(".lmstudio/extensions/backends"), "llama-server.exe"));
+    let lm_model = home
+        .as_ref()
+        .and_then(|h| find_qwen_gguf(&h.join(".lmstudio/models")));
+
+    let using_own_bin = own_bin.is_some();
+    let server_bin = own_bin.or(lm_bin)?;
+    let model_gguf = own_model.or(lm_model)?;
+
+    // Our own binary ships its CUDA DLLs alongside it (resolved via the exe's own dir on
+    // PATH), so no extra dirs are needed there; the LM Studio binary keeps them in a
+    // separate vendor dir that must be added to PATH.
+    let extra_path_dirs = if using_own_bin {
+        Vec::new()
+    } else {
+        home.as_deref().map(cuda_vendor_dirs).unwrap_or_default()
+    };
+
     Some(LocalModelConfig {
         server_bin,
         model_gguf,
         port: LOCAL_MODEL_PORT,
         ctx_size: None,
-        gpu_layers: Some("all".into()),
-        extra_path_dirs: cuda_vendor_dirs(&home),
+        // A high layer count offloads all transformer layers to GPU on the prebuilt build
+        // ("999" is accepted; "all" is not universally parsed).
+        gpu_layers: Some("999".into()),
+        extra_path_dirs,
     })
 }
 

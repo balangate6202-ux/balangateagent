@@ -2,7 +2,9 @@
 //! (graph-as-trace,不按边传数据);控制节点纯编排、无副作用。独立于 autonomy
 //! 的 `TaskPlan`,用自有节点 id。
 
-use agent_core::RiskLevel;
+use std::path::Path;
+
+use agent_core::{PolicyDecision, RiskLevel, ToolInvocation, evaluate_invocation};
 use serde::{Deserialize, Serialize};
 
 use crate::component::ComponentRegistry;
@@ -91,6 +93,42 @@ impl WorkflowGraph {
         }
         Ok(())
     }
+}
+
+/// 对一个节点过策略门:逐构件 `evaluate_invocation`,取最严结果。无审批缓存——
+/// 每次调用都重新裁决(这正是 H3 复跑重门控、补丁③ 循环重门控的设计即保证)。
+pub fn gate_node(
+    node: &WorkflowNode,
+    registry: &ComponentRegistry,
+    workspace: Option<&Path>,
+) -> PolicyDecision {
+    let mut worst = PolicyDecision::Allow {
+        risk: RiskLevel::L1,
+    };
+    for id in &node.component_ids {
+        let Some(component) = registry.get(id) else {
+            continue;
+        };
+        let mut invocation = ToolInvocation::new(node.id.clone(), "run", node.params.clone());
+        if let Some(workspace) = workspace {
+            invocation = invocation.within_workspace(workspace);
+        }
+        let decision = evaluate_invocation(&invocation, component.capability());
+        worst = more_restrictive(worst, decision);
+    }
+    worst
+}
+
+fn rank(decision: &PolicyDecision) -> u8 {
+    match decision {
+        PolicyDecision::Allow { .. } => 0,
+        PolicyDecision::RequireApproval { .. } => 1,
+        PolicyDecision::Deny { .. } => 2,
+    }
+}
+
+fn more_restrictive(a: PolicyDecision, b: PolicyDecision) -> PolicyDecision {
+    if rank(&b) >= rank(&a) { b } else { a }
 }
 
 #[cfg(test)]

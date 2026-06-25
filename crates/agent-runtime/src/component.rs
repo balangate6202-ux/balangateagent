@@ -126,6 +126,38 @@ impl ComponentRegistry {
     }
 }
 
+/// 构件的前端展示视图:把描述层 + 内核算出的 risk 合成一个可序列化对象给画布调色板。
+/// `risk` 由 `Component::risk()` 计算(内核),不是自描述字段。
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ComponentView {
+    pub id: String,
+    pub kind: ComponentKind,
+    pub risk: RiskLevel,
+    pub applicability: String,
+    pub keywords: Vec<String>,
+    pub input_ports: Vec<Port>,
+    pub output_ports: Vec<Port>,
+}
+
+/// 把注册表里的全部构件转成可发给前端的视图列表(按 id 稳定排序,前端列表不抖)。
+pub fn component_views(registry: &ComponentRegistry) -> Vec<ComponentView> {
+    let mut views: Vec<ComponentView> = registry
+        .components
+        .values()
+        .map(|component| ComponentView {
+            id: component.id.clone(),
+            kind: component.kind,
+            risk: component.risk(),
+            applicability: component.spec.applicability.clone(),
+            keywords: component.spec.keywords.clone(),
+            input_ports: component.spec.input_ports.clone(),
+            output_ports: component.spec.output_ports.clone(),
+        })
+        .collect();
+    views.sort_by(|a, b| a.id.cmp(&b.id));
+    views
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,5 +212,37 @@ mod tests {
         assert_eq!(component.kind, ComponentKind::Tool);
         assert_eq!(component.risk(), RiskLevel::L1);
         assert_eq!(component.spec.applicability, "读取工作区文件");
+    }
+
+    #[test]
+    fn component_views_expose_kernel_risk_and_self_description() {
+        let mut registry = ComponentRegistry::new();
+        registry.register(Component::bind(
+            "send_email",
+            ComponentKind::Tool,
+            ComponentSpec {
+                applicability: "给某人发邮件".into(),
+                keywords: vec!["email".into()],
+                input_ports: vec![Port {
+                    name: "to".into(),
+                    ty: "text".into(),
+                }],
+                output_ports: vec![],
+            },
+            Some(ConnectorCapability {
+                declared_read_only: false,
+                has_external_side_effect: true,
+            }),
+        ));
+        let views = component_views(&registry);
+        let view = views
+            .iter()
+            .find(|v| v.id == "send_email")
+            .expect("present");
+        assert_eq!(view.risk, RiskLevel::L3); // 内核算,非自描述
+        assert_eq!(view.applicability, "给某人发邮件"); // 描述层
+        assert_eq!(view.input_ports.len(), 1);
+        let json = serde_json::to_string(view).unwrap();
+        assert!(json.contains("send_email"));
     }
 }

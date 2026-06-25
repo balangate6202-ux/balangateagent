@@ -79,14 +79,19 @@ impl LocalModelServer {
             path.push(';');
             path.push_str(&existing);
         }
-        let child = Command::new(&config.server_bin)
+        let mut command = Command::new(&config.server_bin);
+        command
             .current_dir(workdir)
             .env("PATH", path)
             .args(build_args(config))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+        // No console window for the spawned llama-server (it is a console subsystem exe).
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let child = command
             .spawn()
             .with_context(|| format!("failed to spawn llama-server at {:?}", config.server_bin))?;
         Ok(Self {

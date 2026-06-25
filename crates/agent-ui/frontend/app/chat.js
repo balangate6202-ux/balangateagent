@@ -1,25 +1,21 @@
-// 对话视图:IM 气泡 + token 流式 + 工具状态 + 内联审批卡。移植自旧 app.js,改为
-// Preact 组件。所有文本走插值(默认转义),绝不 innerHTML;审批必须人点确认才执行。
+// 对话视图:纯一问一答,直连模型(`chat` 命令做一次补全,无工具循环、无审批)。
+// 工具循环 / 节点图 / 审批属于「工作流」视图。文本只走插值(默认转义),绝不 innerHTML。
 import { html, useState, useEffect, useRef } from "../vendor/preact-htm.standalone.js";
 import { t } from "./i18n.js";
-import { ApprovalCard } from "./approval.js";
 
 const { invoke } = window.__TAURI__.core;
-const { listen } = window.__TAURI__.event;
 
 let seq = 0;
-const uid = () => `e${seq++}`;
+const uid = () => `m${seq++}`;
 
 export function ChatView() {
-  const [log, setLog] = useState([]);
-  const [status, setStatus] = useState(t("ready"));
-  const [card, setCard] = useState(null);
-  const [running, setRunning] = useState(false);
-  const [task, setTask] = useState("");
+  const [log, setLog] = useState([]); // { id, role: user|assistant|error, body }
   const [model, setModel] = useState("");
-  const streamId = useRef(null); // id of the growing "回答" bubble, or null
+  const [busy, setBusy] = useState(false);
+  const [text, setText] = useState("");
   const logRef = useRef(null);
 
+  // Poll model load/ready state for the header indicator.
   useEffect(() => {
     let timer;
     const poll = () =>
@@ -33,117 +29,57 @@ export function ChatView() {
     return () => clearTimeout(timer);
   }, []);
 
-  const add = (kind, tag, body) => setLog((l) => [...l, { id: uid(), kind, tag, body }]);
-
-  const appendToken = (text) =>
-    setLog((l) => {
-      if (streamId.current) {
-        return l.map((e) => (e.id === streamId.current ? { ...e, body: e.body + text } : e));
-      }
-      const id = uid();
-      streamId.current = id;
-      return [...l, { id, kind: "result", tag: t("answer"), body: text }];
-    });
-
-  useEffect(() => {
-    const unlisten = listen("server-event", (event) => {
-      const m = event.payload;
-      switch (m.type) {
-        case "token":
-          appendToken(m.text);
-          break;
-        case "tool_status": {
-          const kind = m.decision.startsWith("executed")
-            ? "executed"
-            : m.decision === "denied"
-              ? "denied"
-              : "tool";
-          add(kind, `${m.tool}.${m.action}`, m.decision + (m.detail ? ` — ${m.detail}` : ""));
-          break;
-        }
-        case "approval_request":
-          setCard(m.card);
-          setStatus(t("await_approval"));
-          break;
-        case "result": {
-          const evidence =
-            m.evidence && m.evidence.length
-              ? `  ·  证据:${m.evidence.join(", ")}`
-              : "  ·  证据:无(只读)";
-          if (streamId.current) {
-            const id = streamId.current;
-            setLog((l) => l.map((e) => (e.id === id ? { ...e, body: e.body + evidence } : e)));
-            streamId.current = null;
-          } else {
-            add("result", t("answer"), `${m.response}${evidence}`);
-          }
-          setCard(null);
-          setStatus(t("ready"));
-          setRunning(false);
-          break;
-        }
-        case "error":
-          streamId.current = null;
-          add("error", t("error"), m.message);
-          setCard(null);
-          setStatus(t("ready"));
-          setRunning(false);
-          break;
-        case "cancelled":
-          streamId.current = null;
-          add("error", t("cancelled"), t("cancelled"));
-          setCard(null);
-          setRunning(false);
-          break;
-      }
-    });
-    return () => {
-      unlisten.then((off) => off());
-    };
-  }, []);
-
   useEffect(() => {
     if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
-  }, [log]);
+  }, [log, busy]);
 
-  async function run() {
-    const trimmed = task.trim();
-    if (!trimmed) return;
-    streamId.current = null;
-    add("tool", t("task"), trimmed);
-    setRunning(true);
-    setStatus(t("running"));
+  async function send() {
+    const message = text.trim();
+    if (!message || busy) return;
+    setLog((l) => [...l, { id: uid(), role: "user", body: message }]);
+    setText("");
+    setBusy(true);
     try {
-      await invoke("start_task", { task: trimmed });
+      const reply = await invoke("chat", { message });
+      setLog((l) => [...l, { id: uid(), role: "assistant", body: reply || "(空回复)" }]);
     } catch (error) {
-      add("error", t("error"), String(error));
-      setRunning(false);
+      setLog((l) => [...l, { id: uid(), role: "error", body: String(error) }]);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function onKey(e) {
+    // Enter 发送,Shift+Enter 换行。
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      send();
     }
   }
 
   return html`
     <div class="chat">
       <div class="chat-top">
-        ${t("status")}: ${status}${model ? html`　·　模型: ${model}` : ""}
+        ${t("status")}: ${busy ? t("thinking") : t("ready")}${model ? html`　·　模型: ${model}` : ""}
       </div>
       <div class="log" ref=${logRef}>
         ${log.map(
-          (e) => html`
-            <div class=${"entry " + e.kind} key=${e.id}>
-              <span class="tag">${e.tag}</span><span class="body">${e.body}</span>
+          (m) => html`
+            <div class=${"bubble " + m.role} key=${m.id}>
+              <span class="body">${m.body}</span>
             </div>
           `,
         )}
       </div>
-      ${card && html`<${ApprovalCard} card=${card} />`}
       <div class="composer">
         <textarea
           rows="2"
-          placeholder=${t("placeholder")}
-          value=${task}
-          onInput=${(e) => setTask(e.target.value)}
+          placeholder=${t("chat_placeholder")}
+          value=${text}
+          onInput=${(e) => setText(e.target.value)}
+          onKeyDown=${onKey}
         ></textarea>
-        <button disabled=${running} onClick=${run}>${t("run")}</button>
+        <button disabled=${busy} onClick=${send}>${t("send")}</button>
       </div>
     </div>
   `;

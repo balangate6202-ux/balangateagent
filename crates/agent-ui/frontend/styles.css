@@ -148,3 +148,11 @@ button:disabled { background: #3a3d46; color: var(--muted); cursor: default; }
 .composer { display: flex; gap: 8px; align-items: flex-end; }
 .composer textarea { flex: 1; }
 .composer button { margin-top: 0; }
+
+/* --- Chat bubbles (IM) --- */
+.chat .log { display: flex; flex-direction: column; gap: 8px; }
+.bubble { max-width: 78%; padding: 8px 11px; border-radius: 12px; line-height: 1.5; }
+.bubble .body { white-space: pre-wrap; word-break: break-word; }
+.bubble.user { align-self: flex-end; background: #313a52; border: 1px solid #44507a; }
+.bubble.assistant { align-self: flex-start; background: #23252c; border: 1px solid var(--border); }
+.bubble.error { align-self: flex-start; background: #2a1d20; border: 1px solid var(--bad); color: #f2c2c8; }

@@ -2,15 +2,17 @@
 const STRINGS = {
   zh: {
     chat: "对话", workflow: "工作流", collab: "协作", skills: "技能", mcp: "MCP", settings: "设置",
-    run: "运行任务", approve: "批准", deny: "拒绝", no_approval: "暂无待审批",
-    placeholder: "描述一个交给智能体的任务…", ready: "内核就绪 · 模型受控", running: "运行中…",
+    run: "运行任务", send: "发送", thinking: "思考中…", approve: "批准", deny: "拒绝",
+    no_approval: "暂无待审批", chat_placeholder: "问点什么…(直接和模型对话)",
+    placeholder: "描述一个交给智能体的任务…", ready: "就绪", running: "运行中…",
     await_approval: "等待审批", status: "状态", task: "任务", answer: "回答", error: "错误",
     cancelled: "已取消", coming: "即将推出",
   },
   en: {
     chat: "Chat", workflow: "Workflow", collab: "Collab", skills: "Skills", mcp: "MCP", settings: "Settings",
-    run: "Run task", approve: "Approve", deny: "Deny", no_approval: "No pending approval",
-    placeholder: "Describe a task for the agent…", ready: "Kernel ready · model gated", running: "Running…",
+    run: "Run task", send: "Send", thinking: "Thinking…", approve: "Approve", deny: "Deny",
+    no_approval: "No pending approval", chat_placeholder: "Ask anything… (chat directly with the model)",
+    placeholder: "Describe a task for the agent…", ready: "Ready", running: "Running…",
     await_approval: "Awaiting approval", status: "Status", task: "Task", answer: "Answer", error: "Error",
     cancelled: "Cancelled", coming: "Coming soon",
   },

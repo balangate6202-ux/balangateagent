@@ -17,9 +17,9 @@ use std::time::Duration;
 
 use agent_core::{ApprovalCard, ConnectorCapability};
 use agent_runtime::{
-    component_views, AgentOutcome, AgentSession, ComponentRegistry, ComponentView,
-    CompositeExecutor, Config, LlamaProvider, LocalModelConfig, LocalModelServer, ShellExecutor,
-    TokenSink, ToolRegistry, ToolSpec, WorkspaceExecutor,
+    component_views, AgentOutcome, AgentSession, ChatMessage, ComponentRegistry, ComponentView,
+    CompositeExecutor, Config, LlamaProvider, LocalModelConfig, LocalModelServer, Model,
+    ShellExecutor, TokenSink, ToolRegistry, ToolSpec, WorkspaceExecutor,
 };
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, State};
@@ -65,6 +65,25 @@ fn model_status(state: State<'_, AppState>) -> Value {
         "endpoint": state.model_endpoint,
         "label": state.model_label,
     })
+}
+
+/// 对话视图:直连模型的一问一答(无工具循环、无审批)。工具/节点图/审批走「工作流」。
+#[tauri::command]
+async fn chat(state: State<'_, AppState>, message: String) -> Result<String, String> {
+    let mut provider = LlamaProvider::new(&state.model_endpoint, &state.model_label, 0.3);
+    let messages = vec![
+        ChatMessage::new(
+            "system",
+            "你是一个有帮助的助手,直接、简洁地用中文回答用户的问题。",
+        ),
+        ChatMessage::new("user", &message),
+    ];
+    // 不给工具(空数组),模型只作答;读 content(Qwen 把答案放 content,思考放 reasoning)。
+    let turn = provider
+        .complete(&messages, &serde_json::json!([]))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(turn.content.unwrap_or_default())
 }
 
 /// Read-only: the component palette (each component's id/kind/kernel-risk/description).
@@ -493,6 +512,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            chat,
             start_task,
             approve,
             deny,

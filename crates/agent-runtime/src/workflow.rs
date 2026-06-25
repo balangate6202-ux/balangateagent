@@ -54,6 +54,45 @@ impl ControlNode {
     }
 }
 
+/// 连线:表因果/顺序(graph-as-trace,不按边传数据)。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Edge {
+    pub from: String,
+    pub to: String,
+}
+
+/// 控制节点在图里的带 id 条目。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ControlEntry {
+    pub id: String,
+    pub control: ControlNode,
+}
+
+/// 可序列化的工作流图(H1):节点 + 控制节点 + 连线 + 画布坐标。可存盘、可加载(H2)。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WorkflowGraph {
+    pub task: String,
+    pub nodes: Vec<WorkflowNode>,
+    pub controls: Vec<ControlEntry>,
+    pub edges: Vec<Edge>,
+}
+
+impl WorkflowGraph {
+    pub fn to_json(&self) -> serde_json::Result<String> {
+        serde_json::to_string_pretty(self)
+    }
+    pub fn from_json(json: &str) -> serde_json::Result<Self> {
+        serde_json::from_str(json)
+    }
+    /// 结构校验:所有循环控制节点必须有正的迭代上界。
+    pub fn validate(&self) -> Result<(), String> {
+        for entry in &self.controls {
+            entry.control.validate()?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,5 +156,49 @@ mod tests {
             .is_ok()
         );
         assert!(ControlNode::Merge.validate().is_ok());
+    }
+
+    #[test]
+    fn workflow_graph_round_trips_through_json() {
+        let graph = WorkflowGraph {
+            task: "调研并汇报".into(),
+            nodes: vec![WorkflowNode {
+                id: "n1".into(),
+                title: "搜索".into(),
+                component_ids: vec!["read_file".into()],
+                params: json!({"q": "x"}),
+                position: (10.0, 20.0),
+            }],
+            controls: vec![ControlEntry {
+                id: "c1".into(),
+                control: ControlNode::Loop {
+                    body: vec!["n1".into()],
+                    max_iterations: 2,
+                },
+            }],
+            edges: vec![Edge {
+                from: "n1".into(),
+                to: "c1".into(),
+            }],
+        };
+        let restored = WorkflowGraph::from_json(&graph.to_json().unwrap()).unwrap();
+        assert_eq!(restored, graph);
+    }
+
+    #[test]
+    fn graph_validation_rejects_unbounded_loops() {
+        let graph = WorkflowGraph {
+            task: "t".into(),
+            nodes: vec![],
+            controls: vec![ControlEntry {
+                id: "c1".into(),
+                control: ControlNode::Loop {
+                    body: vec![],
+                    max_iterations: 0,
+                },
+            }],
+            edges: vec![],
+        };
+        assert!(graph.validate().is_err());
     }
 }

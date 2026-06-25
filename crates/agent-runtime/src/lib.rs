@@ -81,7 +81,7 @@ pub use prompt::{FragmentCategory, PromptAssembler, PromptFragment};
 pub use routing::{EgressCard, ModelRouter, ProviderConfig, RouteOutcome};
 pub use secret_store::{EnvSecretStore, MapSecretStore, SecretRef, SecretStore, SecretString};
 pub use skill::{SkillError, SkillManifest, activate as activate_skill, compute_checksum};
-pub use workflow::{ControlNode, WorkflowNode, node_risk};
+pub use workflow::{ControlEntry, ControlNode, Edge, WorkflowGraph, WorkflowNode, node_risk};
 
 // --- Code Pack re-exports ---
 #[cfg(feature = "code-pack")]

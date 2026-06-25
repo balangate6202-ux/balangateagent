@@ -79,13 +79,19 @@ UI 与画布层**无任何执行权**;一切落到 ③→④,与单 agent 路径
 **节点 = 一个或多个构件(Component)组合。** 构件才是原子的、可复用、自描述的能力单元;单构件 = 最简节点,`skill`(打包工具子集)本质已是"多构件组合的节点"。
 
 ```
-Component {            // 构件:原子能力单元(规约融合 学件 + Delphi + ComfyUI)
-  id, kind,            // tool | skill | mcp | n8n | subagent
-  capability_ref,      // 指向内核原语:ToolSpec.function_name / skill id / mcp tool / n8n workflow / grant 模板
-  risk,                // = evaluate_invocation 按 ConnectorCapability 算出;UI/agent/作者均不可改
-  ports{in[], out[]},  // 类型化端口(ComfyUI)
-  params_schema,       // published 属性(Delphi)= parameters_schema
-  applicability,       // 适用描述/关键字(学件:供检索匹配;v1 仅写全,语义检索另立 spec)
+Component {                  // 构件:原子能力单元 = 描述层 + 安全层(两层分离)
+  id, kind,                  // tool | skill | mcp | n8n | subagent
+
+  // ── 描述层(自描述规约;作者/模型可提供;仅功能语义,绝不含安全属性)──
+  self_desc {
+    applicability,           // 学件:能做什么 / 何时适用 / 可否复用(供检索复用)
+    ports{in[], out[]},      // ComfyUI:类型化端口"声明形式"(v1 仅借形式;按类型传数据→B/C)
+    params_schema,           // Delphi:published 属性式可视化类型化配置(v1 用)
+  }
+
+  // ── 安全层(内核拥有;绑定 + 裁决;不进自描述,作者/模型不可声明)──
+  capability_ref,            // 内核把构件绑定到已注册原语(ToolSpec/skill/mcp/...)
+  risk,                      // = evaluate_invocation 算出;不可声明
 }
 
 Node {
@@ -100,13 +106,15 @@ Node {
 
 **核心不变量:`risk` 由内核计算,任何人不可声明。** 若 risk 能被 agent 或构件作者标注,"不跑偏"即破——出错/恶意的 agent 可把一个 L3 外发构件标成 L0 自动流。risk = `evaluate_invocation` 对该 capability 的客观裁决,是节点级不跑偏的根;节点 risk 取其构件的最高级。
 
-### 构件规约融合三家(打地基,语义检索另立 spec)
+### 分层吸收三范式(每条只进描述层,绝不进安全层)
 
-- **周志华「学件」** → 构件带**自描述、可机器匹配的规约**(能干什么 / 何时适用),支撑"按任务检索、匹配、复用"而不必懂其内部。v1 先把规约写全(`applicability` + 能力 + 端口);**学件式语义检索 / 构件市场**另立 spec。
-- **Delphi 构件** → 封装:published 属性(= 参数 `params_schema`)、事件、自包含、可内省。
-- **ComfyUI 构件** → 类型化端口 + 参数控件 + 连线组合。
+| 范式 | 借来做什么 | v1 边界 |
+| --- | --- | --- |
+| **Delphi 构件** | 节点**参数/属性面**:published 属性式的可视化、类型化配置 | **v1 用** |
+| **ComfyUI 构件** | 节点**端口/类型声明**:INPUT/RETURN 类型声明的**形式** | v1 借形式;"按类型传数据"的执行语义留 **B/C**(graph-as-trace 不按边传数据) |
+| **周志华「学件」** | 节点/**子图**的**自描述规约**:描述"能做什么、可否复用"——"自描述节点封装给别人用"的理论基础 | v1 写全功能规约;**学件式语义检索/构件市场**另立 spec。**规约只描述功能语义,绝不描述安全属性** |
 
-映射现有内核:构件 ≈ 增强版 `ToolSpec`(加 `applicability` + 端口);`skill` ≈ 多构件组合节点;**构件注册表** v1 由 `ToolSpec` / `skill` / `mcp` 目录汇集。
+映射现有内核:构件 ≈ 增强版 `ToolSpec`(描述层加 `applicability` + 端口形式);`skill` ≈ 多构件组合节点;**构件注册表** v1 由 `ToolSpec` / `skill` / `mcp` 目录汇集。**子图也可带自描述规约**打包复用(接 H1 序列化 / H2 加载),这正是"自描述节点封装给别人用"的落点。
 
 ### 构件 / 节点类型 ↔ 内核原语(全复用,除控制节点)
 
@@ -157,7 +165,7 @@ Pending ──▶ Running ──▶ Done
 
 ## 安全不变量(spec 级,实现必须满足)
 
-1. **节点 risk 由内核算,不可声明**(见节点模型)。
+1. **描述层 / 安全层分离(吸收三范式的唯一红线)**:节点/构件的**自描述规约**(学件 `applicability` + ComfyUI 端口形式 + Delphi 参数面)仅含**功能语义**,作者/模型可提供、可丰富;而 **`risk`、门控、`capability_ref` 由内核拥有与裁决——绝不进入自描述,作者/模型不可声明**。描述层可任意丰富,**安全层不可被描述层侵入**。(否则:一个 L3 外发构件可在自描述里把自己标成 L0 自动流,"不跑偏"即破。)
 2. **人编辑可信 / agent 提议不可信**:agent 不能直接执行,只能提议节点;人可直接改图。
 3. **统一审批卡(补丁②)**:节点 L2/L3 审批卡 与 设置里的云端 `EgressCard`,**是同一个审批卡组件渲染不同动作**,而非两套 UI。保证用户确认心智一致,避免两套审批逻辑演化出不一致的安全行为。
 4. **循环不旁路门控(补丁③)**:循环/分支体内 effectful 节点每次迭代重新门控(见上)。
@@ -188,6 +196,7 @@ Pending ──▶ Running ──▶ Done
   - 节点 → capability 映射走现有 `evaluate_invocation` 门测试。
   - **新增**:控制节点迭代有界(无界循环被拒);**H3 复跑重门控**(载入含 L3 节点的图,复跑断言必 `RequireApproval`);**补丁③ 循环重门控**(循环体内 L3 节点每圈断言重新 `RequireApproval`,不被首圈审批偷渡)。
   - `WorkflowGraph` 序列化 round-trip(H1);**构件规约 schema round-trip + 节点=多构件组合**(node.risk = 各构件最高级)。
+  - **红线**:构件自描述里即便声称 `risk=L0`/伪造能力,执行仍以内核 `evaluate_invocation` 算出的 risk 为准、该审批照样审批(自描述不能覆盖安全层)。
 - **前端**:textContent/默认转义不变量(模型字符串不进 innerHTML);从 `ServerEvent` 渲染节点状态。headless 环境难做 e2e,以 Rust 契约测试 + 手验为主。
 
 任一安全测试不过(risk 可被声明 / 控制节点无界 / 循环或复跑旁路门控 / 模型字符串进 innerHTML),不进入下一步;所有模糊判定 fail-closed。

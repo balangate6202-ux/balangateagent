@@ -7,3 +7,6 @@
 
 /.host-demo/
 /crates/agent-ui/gen/
+
+# brainstorming visual companion
+/.superpowers/

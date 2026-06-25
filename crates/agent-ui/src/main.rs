@@ -15,8 +15,9 @@ use std::time::Duration;
 use agent_core::{ApprovalCard, ConnectorCapability};
 use agent_runtime::config::ProviderKindConfig;
 use agent_runtime::{
-    AgentOutcome, AgentSession, CompositeExecutor, Config, LlamaProvider, ShellExecutor, TokenSink,
-    ToolRegistry, ToolSpec, WorkspaceExecutor,
+    component_views, AgentOutcome, AgentSession, ComponentRegistry, ComponentView,
+    CompositeExecutor, Config, LlamaProvider, ShellExecutor, TokenSink, ToolRegistry, ToolSpec,
+    WorkspaceExecutor,
 };
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, State};
@@ -40,6 +41,32 @@ struct AppState {
     config: Config,
     session: Mutex<Option<HostSession>>,
     emitted: Mutex<usize>,
+    components: ComponentRegistry,
+}
+
+/// Read-only: the component palette (each component's id/kind/kernel-risk/description).
+#[tauri::command]
+fn list_components(state: State<'_, AppState>) -> Vec<ComponentView> {
+    component_views(&state.components)
+}
+
+/// Read-only: the configured model/API providers, marking the default.
+#[tauri::command]
+fn list_providers(state: State<'_, AppState>) -> Vec<Value> {
+    state
+        .config
+        .model
+        .providers
+        .iter()
+        .map(|provider| {
+            json!({
+                "id": provider.id,
+                "kind": format!("{:?}", provider.kind),
+                "model": provider.model,
+                "is_default": provider.id == state.config.model.default,
+            })
+        })
+        .collect()
 }
 
 #[tauri::command]
@@ -60,9 +87,17 @@ async fn start_task(
 }
 
 #[tauri::command]
-async fn approve(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+async fn approve(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    approval_id: String,
+) -> Result<(), String> {
     let mut guard = state.session.lock().await;
     let session = guard.as_mut().ok_or("no active session")?;
+    // Verify the id matches the pending call before authorizing (no batch/stale approval).
+    if session.pending_approval_id().as_deref() != Some(&approval_id) {
+        return Err("stale or mismatched approval id".into());
+    }
     let forwarder = begin_stream(&app, session);
     let outcome = session.approve().await;
     end_stream(session, forwarder).await;
@@ -72,9 +107,17 @@ async fn approve(app: AppHandle, state: State<'_, AppState>) -> Result<(), Strin
 }
 
 #[tauri::command]
-async fn deny(app: AppHandle, state: State<'_, AppState>, reason: String) -> Result<(), String> {
+async fn deny(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    approval_id: String,
+    reason: String,
+) -> Result<(), String> {
     let mut guard = state.session.lock().await;
     let session = guard.as_mut().ok_or("no active session")?;
+    if session.pending_approval_id().as_deref() != Some(&approval_id) {
+        return Err("stale or mismatched approval id".into());
+    }
     let forwarder = begin_stream(&app, session);
     let outcome = session.deny(&reason).await;
     end_stream(session, forwarder).await;
@@ -124,6 +167,7 @@ async fn emit_outcome(app: &AppHandle, state: &AppState, outcome: &AgentOutcome)
             "server-event",
             json!({
                 "type": "tool_status",
+                "call_id": record.call_id,
                 "tool": record.tool,
                 "action": record.action,
                 "decision": record.decision,
@@ -140,7 +184,17 @@ async fn emit_outcome(app: &AppHandle, state: &AppState, outcome: &AgentOutcome)
             "evidence": outcome.completion_evidence().executed_actions,
         }),
         AgentOutcome::AwaitingApproval { card, .. } => {
-            json!({"type":"approval_request","card": card_to_value(card)})
+            // approval_id = the awaiting call's id (recorded on the needs_approval entry);
+            // also embedded in the card so the frontend's single `card` prop carries it.
+            let approval_id = audit
+                .iter()
+                .rev()
+                .find(|record| record.decision == "needs_approval")
+                .map(|record| record.call_id.clone())
+                .unwrap_or_default();
+            let mut card_value = card_to_value(card);
+            card_value["approval_id"] = json!(approval_id);
+            json!({"type":"approval_request","approval_id": approval_id, "card": card_value})
         }
         AgentOutcome::Failed { reason, .. } => json!({"type":"error","message":reason}),
     };
@@ -232,6 +286,11 @@ fn build_registry(root: &str) -> ToolRegistry {
     registry
 }
 
+/// Build the component palette from the same tool registry the session uses.
+fn build_component_registry(config: &Config) -> ComponentRegistry {
+    ComponentRegistry::from_tools(&build_registry(&config.workspace.root))
+}
+
 fn load_config() -> Config {
     let source = std::env::var("AGENT_CONFIG")
         .ok()
@@ -243,13 +302,22 @@ fn load_config() -> Config {
 
 fn main() {
     let config = load_config();
+    let components = build_component_registry(&config);
     tauri::Builder::default()
         .manage(AppState {
             config,
             session: Mutex::new(None),
             emitted: Mutex::new(0),
+            components,
         })
-        .invoke_handler(tauri::generate_handler![start_task, approve, deny, cancel])
+        .invoke_handler(tauri::generate_handler![
+            start_task,
+            approve,
+            deny,
+            cancel,
+            list_components,
+            list_providers
+        ])
         .run(tauri::generate_context!())
         .expect("failed to launch the desktop agent");
 }

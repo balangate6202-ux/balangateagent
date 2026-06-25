@@ -58,7 +58,7 @@ pub mod delegation;
 // --- Core base re-exports ---
 pub use agent::{AgentOutcome, AgentSession, CompletionEvidence, DispatchRecord};
 pub use checkpoint::Checkpoint;
-pub use component::{Component, ComponentKind, ComponentSpec, Port};
+pub use component::{Component, ComponentKind, ComponentRegistry, ComponentSpec, Port};
 pub use composite::{CompositeExecutor, DynToolExecutor};
 pub use config::{Config, ConfigError, PermissionMode, capability_from_str};
 pub use dispatch::{Dispatch, ToolExecutor, ToolRegistry, ToolSpec, dispatch_tool_call};

@@ -4,8 +4,12 @@
 //! - **安全层**:`capability` 私有,由内核绑定;`risk()` 由 `agent_core::capability_risk`
 //!   计算。自描述**不可**声明或覆盖安全层(spec 安全不变量 #1)。
 
+use std::collections::HashMap;
+
 use agent_core::{ConnectorCapability, RiskLevel, capability_risk};
 use serde::{Deserialize, Serialize};
+
+use crate::dispatch::{ToolRegistry, ToolSpec};
 
 /// 类型化端口"声明形式"(借 ComfyUI 形式;v1 不按类型传数据)。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +75,54 @@ impl Component {
     }
 }
 
+/// 构件注册表:把内核已注册的能力汇集成可被节点引用的构件。v1 从 `ToolRegistry`
+/// 绑定(技能/MCP 也以 ToolSpec 形式注册,故一并纳入,kind 暂统一为 Tool)。
+#[derive(Debug, Clone, Default)]
+pub struct ComponentRegistry {
+    components: HashMap<String, Component>,
+}
+
+impl ComponentRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 由一个 `ToolSpec` 绑定出构件:描述层取自 `description`/`parameters_schema`,
+    /// 安全层 `capability` 原样取自 ToolSpec(内核侧来源,非自描述)。
+    pub fn bind_tool(&mut self, spec: &ToolSpec) -> &mut Self {
+        let component = Component::bind(
+            spec.function_name.clone(),
+            ComponentKind::Tool,
+            ComponentSpec {
+                applicability: spec.description.clone(),
+                keywords: Vec::new(),
+                input_ports: Vec::new(),
+                output_ports: Vec::new(),
+            },
+            spec.capability,
+        );
+        self.components.insert(component.id.clone(), component);
+        self
+    }
+
+    pub fn from_tools(tools: &ToolRegistry) -> Self {
+        let mut registry = Self::new();
+        for spec in tools.iter() {
+            registry.bind_tool(spec);
+        }
+        registry
+    }
+
+    pub fn register(&mut self, component: Component) -> &mut Self {
+        self.components.insert(component.id.clone(), component);
+        self
+    }
+
+    pub fn get(&self, id: &str) -> Option<&Component> {
+        self.components.get(id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,5 +156,26 @@ mod tests {
             Some(ConnectorCapability::read_only()),
         );
         assert_eq!(component.risk(), RiskLevel::L1);
+    }
+
+    #[test]
+    fn registry_binds_tool_specs_into_components() {
+        use crate::dispatch::{ToolRegistry, ToolSpec};
+        use serde_json::json;
+        let mut tools = ToolRegistry::new();
+        tools.register(ToolSpec {
+            function_name: "read_file".into(),
+            tool: "fs".into(),
+            action: "read".into(),
+            description: "读取工作区文件".into(),
+            capability: Some(ConnectorCapability::read_only()),
+            uses_workspace: true,
+            parameters_schema: json!({"type":"object"}),
+        });
+        let registry = ComponentRegistry::from_tools(&tools);
+        let component = registry.get("read_file").expect("已绑定");
+        assert_eq!(component.kind, ComponentKind::Tool);
+        assert_eq!(component.risk(), RiskLevel::L1);
+        assert_eq!(component.spec.applicability, "读取工作区文件");
     }
 }

@@ -17,6 +17,7 @@
 // --- Core base (always compiled) ---
 pub mod agent;
 pub mod checkpoint;
+pub mod component;
 pub mod composite;
 pub mod config;
 pub mod dispatch;
@@ -29,6 +30,7 @@ pub mod model;
 pub mod prompt;
 pub mod routing;
 pub mod skill;
+pub mod workflow;
 
 // --- Code Pack ---
 #[cfg(feature = "code-pack")]
@@ -57,6 +59,7 @@ pub mod delegation;
 // --- Core base re-exports ---
 pub use agent::{AgentOutcome, AgentSession, CompletionEvidence, DispatchRecord};
 pub use checkpoint::Checkpoint;
+pub use component::{Component, ComponentKind, ComponentRegistry, ComponentSpec, Port};
 pub use composite::{CompositeExecutor, DynToolExecutor};
 pub use config::{Config, ConfigError, PermissionMode, capability_from_str};
 pub use dispatch::{Dispatch, ToolExecutor, ToolRegistry, ToolSpec, dispatch_tool_call};
@@ -78,6 +81,9 @@ pub use prompt::{FragmentCategory, PromptAssembler, PromptFragment};
 pub use routing::{EgressCard, ModelRouter, ProviderConfig, RouteOutcome};
 pub use secret_store::{EnvSecretStore, MapSecretStore, SecretRef, SecretStore, SecretString};
 pub use skill::{SkillError, SkillManifest, activate as activate_skill, compute_checksum};
+pub use workflow::{
+    ControlEntry, ControlNode, Edge, WorkflowGraph, WorkflowNode, gate_node, node_risk,
+};
 
 // --- Code Pack re-exports ---
 #[cfg(feature = "code-pack")]

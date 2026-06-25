@@ -226,6 +226,17 @@ impl ApprovalCard {
     }
 }
 
+/// 由 capability 客观推导风险等级——构件层与策略门的**唯一** risk 来源。
+/// 无能力声明或外发副作用 = L3;只读 = L1;其余(本地写)= L2。
+pub fn capability_risk(capability: Option<ConnectorCapability>) -> RiskLevel {
+    match capability {
+        None => RiskLevel::L3,
+        Some(cap) if cap.has_external_side_effect => RiskLevel::L3,
+        Some(cap) if cap.declared_read_only => RiskLevel::L1,
+        Some(_) => RiskLevel::L2,
+    }
+}
+
 pub fn evaluate_invocation(
     invocation: &ToolInvocation,
     capability: Option<ConnectorCapability>,
@@ -274,25 +285,22 @@ pub fn evaluate_invocation(
         }
     }
 
-    match capability {
-        None => PolicyDecision::RequireApproval {
-            risk: RiskLevel::L3,
+    let risk = capability_risk(capability);
+    match risk {
+        RiskLevel::L1 => PolicyDecision::Allow { risk },
+        RiskLevel::L3 if capability.is_none() => PolicyDecision::RequireApproval {
+            risk,
             reasons: vec!["unknown connector capability".into()],
         },
-        Some(capability) if capability.has_external_side_effect => {
-            PolicyDecision::RequireApproval {
-                risk: RiskLevel::L3,
-                reasons: vec!["external side effect".into()],
-            }
-        }
-        Some(capability) if capability.declared_read_only => PolicyDecision::Allow {
-            risk: RiskLevel::L1,
+        RiskLevel::L3 => PolicyDecision::RequireApproval {
+            risk,
+            reasons: vec!["external side effect".into()],
         },
         // A local, non-external write (e.g. a file edit) is L2: it needs preview/confirm
         // but is reversible and not an exfiltration/escalation. L3 is reserved for
         // external send, delete, and privilege escalation.
-        Some(_) => PolicyDecision::RequireApproval {
-            risk: RiskLevel::L2,
+        _ => PolicyDecision::RequireApproval {
+            risk,
             reasons: vec!["local write requires preview".into()],
         },
     }
@@ -438,5 +446,32 @@ pub fn resume_after_reconcile(events: &[AuditEvent]) -> Result<TaskState, TaskTr
         Ok(TaskState::Running)
     } else {
         Err(TaskTransitionError::InvalidTransition)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn capability_risk_maps_each_capability_tier() {
+        use super::{ConnectorCapability, RiskLevel, capability_risk};
+        assert_eq!(capability_risk(None), RiskLevel::L3);
+        assert_eq!(
+            capability_risk(Some(ConnectorCapability::read_only())),
+            RiskLevel::L1
+        );
+        assert_eq!(
+            capability_risk(Some(ConnectorCapability {
+                declared_read_only: false,
+                has_external_side_effect: false
+            })),
+            RiskLevel::L2
+        );
+        assert_eq!(
+            capability_risk(Some(ConnectorCapability {
+                declared_read_only: false,
+                has_external_side_effect: true
+            })),
+            RiskLevel::L3
+        );
     }
 }

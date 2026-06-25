@@ -76,6 +76,13 @@ impl ToolRegistry {
         self.specs.get(function_name)
     }
 
+    /// 按注册顺序遍历所有工具规格(构件注册表据此汇集)。
+    pub fn iter(&self) -> impl Iterator<Item = &ToolSpec> {
+        self.order
+            .iter()
+            .filter_map(move |name| self.specs.get(name))
+    }
+
     /// The OpenAI `tools` array advertised to the model, in registration order.
     pub fn schema(&self) -> Value {
         Value::Array(

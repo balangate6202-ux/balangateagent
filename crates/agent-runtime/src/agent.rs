@@ -126,6 +126,10 @@ pub struct AgentSession<M, E> {
     /// Where streamed assistant tokens go. Defaults to a no-op sink; the IPC server
     /// attaches a live one so it can forward `ServerEvent::Token` to a client.
     token_sink: TokenSink,
+    /// Whether to drive turns with server-side token streaming. Default `true`. Set
+    /// `false` for endpoints whose streaming is unreliable (e.g. some local LM Studio
+    /// builds return an empty/hanging stream); the turn then uses one-shot `complete`.
+    streaming: bool,
     /// When the session runs under a delegation, calls are additionally constrained to
     /// the grant's tool set, budget, and status.
     #[cfg(feature = "collaboration-pack")]
@@ -184,9 +188,16 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
             pending: VecDeque::new(),
             executed_call_ids: Vec::new(),
             token_sink: TokenSink::none(),
+            streaming: true,
             #[cfg(feature = "collaboration-pack")]
             delegation: None,
         }
+    }
+
+    /// Choose whether turns stream server-side (`true`, default) or use one-shot
+    /// `complete` (`false`, for endpoints with unreliable streaming).
+    pub fn set_streaming(&mut self, streaming: bool) {
+        self.streaming = streaming;
     }
 
     /// Attach a sink for streamed assistant tokens (the IPC server forwards them to a
@@ -256,6 +267,7 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
             pending: checkpoint.pending.into_iter().collect(),
             executed_call_ids: checkpoint.executed_call_ids,
             token_sink: TokenSink::none(),
+            streaming: true,
             #[cfg(feature = "collaboration-pack")]
             delegation: None,
         }
@@ -421,10 +433,13 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
                 return Ok(self.failed(format!("agent exceeded {MAX_TURNS} turns")));
             }
             self.turns += 1;
-            let turn = self
-                .model
-                .complete_streaming(&self.transcript, &self.tools, self.token_sink.clone())
-                .await?;
+            let turn = if self.streaming {
+                self.model
+                    .complete_streaming(&self.transcript, &self.tools, self.token_sink.clone())
+                    .await?
+            } else {
+                self.model.complete(&self.transcript, &self.tools).await?
+            };
 
             if turn.tool_calls.is_empty() {
                 let response = turn.content.unwrap_or_default();

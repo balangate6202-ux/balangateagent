@@ -27,6 +27,7 @@ pub mod ipc;
 pub mod ipc_server;
 pub mod mcp;
 pub mod model;
+pub mod model_runtime;
 pub mod prompt;
 pub mod routing;
 pub mod skill;
@@ -79,6 +80,9 @@ pub use mcp::{
 pub use model::{
     AssistantTurn, ChatMessage, CloudProvider, LlamaProvider, Model, ScriptedModel, TokenSink,
     WireToolCall,
+};
+pub use model_runtime::{
+    LocalModelConfig, LocalModelServer, build_args as model_server_args, wait_until_ready,
 };
 pub use prompt::{FragmentCategory, PromptAssembler, PromptFragment};
 pub use routing::{EgressCard, ModelRouter, ProviderConfig, RouteOutcome};

@@ -317,6 +317,9 @@ impl LlamaProvider {
         Self {
             client: reqwest::ClientBuilder::new()
                 .no_proxy()
+                // A single turn shouldn't take minutes; cap it so a hung generation surfaces as
+                // an error instead of an endless "思考中…".
+                .timeout(std::time::Duration::from_secs(180))
                 .build()
                 .expect("local model HTTP client configuration is valid"),
             endpoint: endpoint.into().trim_end_matches('/').to_owned(),
@@ -333,18 +336,13 @@ fn assistant_turn_from_response(response: &Value) -> Result<AssistantTurn> {
         .pointer("/choices/0/message")
         .ok_or_else(|| anyhow!("model response lacks choices[0].message"))?;
 
-    // Reasoning models (Qwen3.x) sometimes return an empty `content` with the answer in
-    // `reasoning_content`; fall back to it so a thinking-only turn isn't treated as empty.
+    // Only the real `content` is the answer. `reasoning_content` (Qwen3.x thinking) is NOT
+    // surfaced — it's internal; a thinking-only turn yields `None`, which the agent loop turns
+    // into an auto-continue ("give the final answer") rather than dumping raw reasoning.
     let content = message
         .get("content")
         .and_then(Value::as_str)
         .filter(|text| !text.is_empty())
-        .or_else(|| {
-            message
-                .get("reasoning_content")
-                .and_then(Value::as_str)
-                .filter(|text| !text.is_empty())
-        })
         .map(str::to_owned);
 
     let tool_calls = match message.get("tool_calls") {
@@ -354,10 +352,8 @@ fn assistant_turn_from_response(response: &Value) -> Result<AssistantTurn> {
         Some(other) => return Err(anyhow!("tool_calls was not an array: {other}")),
     };
 
-    if content.is_none() && tool_calls.is_empty() {
-        return Err(anyhow!("model response had neither content nor tool calls"));
-    }
-
+    // An empty turn (no content, no tool calls) is not an error here — the agent loop nudges
+    // the model to produce a final answer (bounded retries).
     Ok(AssistantTurn {
         content,
         tool_calls,

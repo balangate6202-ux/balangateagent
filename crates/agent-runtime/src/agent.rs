@@ -22,6 +22,8 @@ use crate::model::{ChatMessage, Model, TokenSink, WireToolCall};
 use crate::todo::parse_todo_write_args;
 
 const MAX_TURNS: u32 = 12;
+/// How many times to nudge a "thinking-only" (empty) turn to finalize before giving up.
+const MAX_EMPTY_REPLIES: u32 = 2;
 
 /// One entry in the task audit trail: what the model tried and what the gate decided.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +129,8 @@ pub struct AgentSession<M, E> {
     audit: Vec<DispatchRecord>,
     state: TaskState,
     turns: u32,
+    /// Consecutive thinking-only (empty) turns nudged to finalize; bounds the auto-continue.
+    empty_replies: u32,
     /// Unprocessed tool calls from the current assistant turn. When the session is
     /// `AwaitingApproval`, the front of this queue is the call awaiting a decision.
     pending: VecDeque<WireToolCall>,
@@ -204,6 +208,7 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
             audit: Vec::new(),
             state: TaskState::Planning,
             turns: 0,
+            empty_replies: 0,
             pending: VecDeque::new(),
             executed_call_ids: Vec::new(),
             token_sink: TokenSink::none(),
@@ -287,6 +292,7 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
             audit: checkpoint.audit,
             state: checkpoint.state,
             turns: checkpoint.turns,
+            empty_replies: 0,
             pending: checkpoint.pending.into_iter().collect(),
             executed_call_ids: checkpoint.executed_call_ids,
             token_sink: TokenSink::none(),
@@ -602,6 +608,25 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
 
             if turn.tool_calls.is_empty() {
                 let response = turn.content.unwrap_or_default();
+                // Reasoning-only turn: the model "thought" but produced no answer. Don't surface
+                // raw reasoning — nudge it to finalize and continue (bounded), so it auto-executes
+                // to a clean answer instead of leaving the user with nothing or a thinking dump.
+                if response.trim().is_empty() {
+                    if self.empty_replies < MAX_EMPTY_REPLIES {
+                        self.empty_replies += 1;
+                        self.transcript.push(ChatMessage::new(
+                            "user",
+                            "请直接给出最终回答,不要只输出思考过程。",
+                        ));
+                        continue;
+                    }
+                    self.state =
+                        transition(self.state, TaskEvent::Verify).map_err(anyhow::Error::msg)?;
+                    return Ok(self.responded(
+                        "(模型只输出了思考、没有给出最终回答,请重试或换个问法。)".to_owned(),
+                    ));
+                }
+                self.empty_replies = 0;
                 self.state =
                     transition(self.state, TaskEvent::Verify).map_err(anyhow::Error::msg)?;
                 return Ok(self.responded(response));

@@ -746,41 +746,161 @@ fn discover_local_model() -> Option<LocalModelConfig> {
 
 /// Locate the bundled baostock MCP server script (next to the exe when packaged, or under
 /// the crate dir in dev where the app is launched with that working directory).
-fn baostock_script_path() -> Option<PathBuf> {
-    let mut candidates = vec![PathBuf::from("mcp").join("baostock_mcp.py")];
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("mcp").join("baostock_mcp.py"));
-        }
-    }
-    candidates.into_iter().find(|p| p.exists())
+/// One MCP server declared in `servers.json`. The local config — not the server — decides
+/// whether it connects (`enabled`) and whether its tools are treated as read-only (capability
+/// stays kernel-owned; the server never declares its own risk).
+struct McpServerConfig {
+    id: String,
+    transport: String, // "stdio" | "http" (only stdio connects in v1)
+    command: String,
+    args: Vec<String>,
+    #[allow(dead_code)]
+    url: String,
+    enabled: bool,
+    read_only: bool,
 }
 
-/// Connect the agent's MCP servers (currently: baostock 股票数据). Each becomes a set of gated
-/// tools whose capability is set **locally** (read-only data fetch → L1), never by the server.
+fn parse_server(value: &Value) -> Option<McpServerConfig> {
+    Some(McpServerConfig {
+        id: value.get("id")?.as_str()?.to_owned(),
+        transport: value
+            .get("transport")
+            .and_then(Value::as_str)
+            .unwrap_or("stdio")
+            .to_owned(),
+        command: value
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        args: value
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        url: value
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        enabled: value.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+        read_only: value
+            .get("read_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+    })
+}
+
+/// `%LOCALAPPDATA%\DesktopAgent\mcp\servers.json` — the app-owned MCP server registry.
+fn mcp_config_path() -> PathBuf {
+    app_data_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("mcp")
+        .join("servers.json")
+}
+
+/// The seed config written on first run: baostock as the first stdio server.
+fn default_mcp_config_json() -> Value {
+    json!({"servers": [{
+        "id": "mcp:baostock",
+        "transport": "stdio",
+        "command": "python",
+        "args": ["mcp/baostock_mcp.py"],
+        "enabled": true,
+        "read_only": true
+    }]})
+}
+
+/// Load the MCP server registry, writing the default on first run. An unparseable file is
+/// left untouched (we fall back to defaults in memory rather than clobber the user's edits).
+fn load_or_init_mcp_config() -> Vec<McpServerConfig> {
+    let path = mcp_config_path();
+    let value = match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str::<Value>(&text).unwrap_or_else(|_| {
+            eprintln!("mcp servers.json is unparseable; using defaults without overwriting it");
+            default_mcp_config_json()
+        }),
+        Err(_) => {
+            let value = default_mcp_config_json();
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap_or_default());
+            value
+        }
+    };
+    value
+        .get("servers")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(parse_server).collect())
+        .unwrap_or_default()
+}
+
+/// Resolve a relative file argument (e.g. a bundled `mcp/foo.py`) against the cwd, then the
+/// exe dir, so a packaged app finds bundled scripts. Non-path args (flags) pass through.
+fn resolve_mcp_arg(arg: &str) -> String {
+    let path = PathBuf::from(arg);
+    if path.is_absolute() || path.exists() {
+        return arg.to_owned();
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join(&path);
+            if candidate.exists() {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+    }
+    arg.to_owned()
+}
+
+/// Connect every **enabled** MCP server from `servers.json`. Each becomes a set of gated tools
+/// whose capability is set **locally** (read-only data fetch → L1), never by the server.
 /// Failures are non-fatal — the agent just runs without that server's tools.
 async fn connect_mcp_servers() -> Vec<McpConn> {
     let mut conns = Vec::new();
-    if let Some(script) = baostock_script_path() {
-        let script = script.to_string_lossy().into_owned();
-        match StdioMcpTransport::connect("python", &[&script]).await {
+    for cfg in load_or_init_mcp_config() {
+        if !cfg.enabled {
+            continue;
+        }
+        if cfg.transport != "stdio" {
+            eprintln!(
+                "MCP server {} transport {:?} not yet supported (stdio only in v1)",
+                cfg.id, cfg.transport
+            );
+            continue;
+        }
+        let args: Vec<String> = cfg.args.iter().map(|a| resolve_mcp_arg(a)).collect();
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        match StdioMcpTransport::connect(&cfg.command, &arg_refs).await {
             Ok(transport) => {
                 let transport = Arc::new(transport);
                 let tools = transport.list_tools().await.unwrap_or_default();
                 if !tools.is_empty() {
-                    // baostock 工具都是只读数据查询(不改外部状态)→ L1,自动执行;参数仍过 egress。
-                    let read_only = ConnectorCapability::read_only();
+                    // Capability comes from the local config, never the server (kernel red line).
+                    let cap = if cfg.read_only {
+                        ConnectorCapability::read_only()
+                    } else {
+                        ConnectorCapability {
+                            declared_read_only: false,
+                            has_external_side_effect: false,
+                        }
+                    };
                     let catalog: McpCapabilityCatalog =
-                        tools.iter().map(|t| (t.name.clone(), read_only)).collect();
+                        tools.iter().map(|t| (t.name.clone(), cap)).collect();
                     conns.push(McpConn {
-                        server_id: "mcp:baostock".into(),
+                        server_id: cfg.id.clone(),
                         transport,
                         tools,
                         catalog,
                     });
                 }
             }
-            Err(error) => eprintln!("baostock MCP connect failed: {error}"),
+            Err(error) => eprintln!("MCP server {} connect failed: {error}", cfg.id),
         }
     }
     conns

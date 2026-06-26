@@ -203,3 +203,11 @@ button:disabled { background: #3a3d46; color: var(--muted); cursor: default; }
 .settings-test.ok { color: var(--ok); }
 .settings-test.bad { color: var(--bad); }
 .settings-test pre { white-space: pre-wrap; word-break: break-word; color: var(--muted); margin: 6px 0 0; font-size: 12px; }
+
+.deep-steps { list-style: none; margin: 6px 0; padding: 8px 12px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; }
+.deep-step { display: flex; align-items: center; gap: 8px; padding: 3px 0; color: var(--muted); }
+.deep-step .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+.deep-step.running .dot { background: var(--warn); }
+.deep-step.running { color: var(--text); }
+.deep-step.completed .dot { background: var(--ok); }
+.deep-step.completed { color: var(--text); }

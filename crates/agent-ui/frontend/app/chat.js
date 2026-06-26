@@ -15,6 +15,8 @@ export function ChatView() {
   const [busy, setBusy] = useState(false);
   const [text, setText] = useState("");
   const [planMode, setPlanMode] = useState(false);
+  const [deepMode, setDeepMode] = useState(false);
+  const [steps, setSteps] = useState(null);
   const logRef = useRef(null);
   const streamRef = useRef(null); // id of the assistant bubble being streamed into, or null
 
@@ -41,6 +43,18 @@ export function ChatView() {
     return () => {
       if (unlisten) unlisten();
     };
+  }, []);
+
+  // Live step events for deep-mode task decomposition progress.
+  useEffect(() => {
+    let un;
+    listen("chat-step", (e) => {
+      const p = e.payload || {};
+      if (p.phase === "plan") setSteps((p.titles || []).map((title) => ({ title, status: "pending" })));
+      else if (p.phase === "run") setSteps((s) => (s || []).map((it, i) => (i === p.index ? { ...it, status: "running" } : it)));
+      else if (p.phase === "done") setSteps((s) => (s || []).map((it, i) => (i === p.index ? { ...it, status: "completed" } : it)));
+    }).then((fn) => (un = fn));
+    return () => un && un();
   }, []);
 
   // Poll model load/ready state for the header indicator.
@@ -87,12 +101,13 @@ export function ChatView() {
   async function send() {
     const message = text.trim();
     if (!message || busy) return;
+    setSteps(null);
     setLog((l) => [...l, { id: uid(), role: "user", body: message }]);
     setText("");
     setBusy(true);
     streamRef.current = null;
     try {
-      finalizeReply(await invoke("chat", { message, planMode }));
+      finalizeReply(await invoke("chat", { message, planMode, deep: deepMode }));
     } catch (error) {
       streamRef.current = null;
       setLog((l) => [...l, { id: uid(), role: "error", body: String(error) }]);
@@ -131,6 +146,10 @@ export function ChatView() {
           <input type="checkbox" checked=${planMode} onChange=${(e) => setPlanMode(e.target.checked)} />
           ${t("plan_mode")}
         </label>
+        <label class="plan-toggle">
+          <input type="checkbox" checked=${deepMode} onChange=${(e) => setDeepMode(e.target.checked)} />
+          ${t("deep_mode")}
+        </label>
       </div>
       <div class="log" ref=${logRef}>
         ${log.map((m) =>
@@ -156,6 +175,13 @@ export function ChatView() {
               `
             : html`<div class=${"bubble " + m.role} key=${m.id}><span class="body">${m.body}</span></div>`,
         )}
+        ${steps
+          ? html`<ul class="deep-steps">
+              ${steps.map((s, i) => html`<li class=${"deep-step " + s.status} key=${i}>
+                <span class="dot"></span>${s.title}
+              </li>`)}
+            </ul>`
+          : ""}
       </div>
       <div class="composer">
         <textarea

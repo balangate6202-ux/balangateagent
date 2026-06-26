@@ -25,17 +25,26 @@ _MAX_ROWS = 500
 
 
 def _connect():
+    """连接量化库。密码来源(都不入源码):
+    1) 环境变量 PG_PASSWORD(若已设);否则
+    2) 不传 password,由 libpq 自动读标准密码文件
+       %APPDATA%\\postgresql\\pgpass.conf(Windows)/ ~/.pgpass(Unix),
+       行格式:host:port:dbname:user:password,如 localhost:5432:eastmoney:postgres:你的密码
+    两者都没有时连接会失败 → 报错(不崩溃)。"""
     global _CONN
     if _CONN is not None and _CONN.closed == 0:
         return _CONN
-    _CONN = psycopg2.connect(
+    kwargs = dict(
         host=os.environ.get("PG_HOST", "localhost"),
         port=int(os.environ.get("PG_PORT", "5432")),
         user=os.environ.get("PG_USER", "postgres"),
-        password=os.environ["PG_PASSWORD"],  # KeyError if unset -> reported as tool error
         dbname=os.environ.get("PG_DATABASE", "eastmoney"),
         connect_timeout=8,
     )
+    password = os.environ.get("PG_PASSWORD")
+    if password:
+        kwargs["password"] = password  # else libpq reads pgpass.conf / ~/.pgpass
+    _CONN = psycopg2.connect(**kwargs)
     _CONN.set_session(readonly=True, autocommit=True)  # 双保险:会话只读
     return _CONN
 

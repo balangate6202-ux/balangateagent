@@ -51,6 +51,7 @@ export function SettingsView() {
           <li>${t("set_pg_step2")}</li>
           <li>${t("set_pg_step3")}</li>
         </ol>
+        <p class="settings-note">${t("set_pg_file")}</p>
         <button class="settings-refresh" onClick=${refresh}>${t("set_recheck")}</button>
       </div>
     </div>

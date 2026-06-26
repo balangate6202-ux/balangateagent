@@ -333,10 +333,18 @@ fn assistant_turn_from_response(response: &Value) -> Result<AssistantTurn> {
         .pointer("/choices/0/message")
         .ok_or_else(|| anyhow!("model response lacks choices[0].message"))?;
 
+    // Reasoning models (Qwen3.x) sometimes return an empty `content` with the answer in
+    // `reasoning_content`; fall back to it so a thinking-only turn isn't treated as empty.
     let content = message
         .get("content")
         .and_then(Value::as_str)
         .filter(|text| !text.is_empty())
+        .or_else(|| {
+            message
+                .get("reasoning_content")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+        })
         .map(str::to_owned);
 
     let tool_calls = match message.get("tool_calls") {

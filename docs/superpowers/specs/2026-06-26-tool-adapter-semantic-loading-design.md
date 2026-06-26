@@ -95,9 +95,12 @@ pub struct BudgetLedger {
 |---|---|---|
 | 是否检索 Skill | `required.is_empty()` → 否;`required ⊄ loaded_axes ∧ retrieval_budget>0` → 是 | 见 A.1 两段闸门 |
 | 是否检索 Tool | 选定 Skill 的 `resolve(requested_tools)` 未全加载 ∧ budget>0 | 检索,`retrieval_budget--` |
-| **重试** | 结果是**执行/传输错误** ∧ `retry_budget>0` | 重试同工具,`retry_budget--` |
-| **重检索** | 结果**有效但** `required ⊄ loaded_axes` ∧ `retrieval_budget>0` | 重检索,`retrieval_budget--` |
-| **结束** | `CompletionEvidence` 满足(**派生自 audit,非模型自述**)∨ 任一 budget==0 ∨ `step==0` | 终止节点 |
+| **重试**(瞬时错) | 结果是**瞬时错误**(传输超时 / 5xx)∧ `retry_budget>0` | 重试同工具,`retry_budget--` |
+| **重检索**(永久错) | 结果是**永久错误**(adapter 报"工具不存在 / 已下线") | 触发一次对账(D.3)+ 重检索,**不烧 retry_budget** |
+| **重检索**(能力不足) | 结果**有效但** `required ⊄ loaded_axes` ∧ `retrieval_budget>0` | 重检索,`retrieval_budget--` |
+| **结束** | `CompletionEvidence` 满足(**派生自 audit,非模型自述**)∨ 任一 budget==0 ∨ `step==0` | 终止节点,**记录原因** `Completed(evidence_ref) \| BudgetExhausted(which) \| StepExhausted` 并 append trace |
+
+> **错误分类(修复 stale 烧预算)**:`execute()` 的错误必须区分 **transient**(超时/5xx → 重试)与 **permanent**(adapter 明确报工具不存在/已下线 → **不重试**,立刻对账 + 重检索)。否则 stale 工具会把 `retry_budget` 烧光才退出,而正确动作是立即重新发现。
 
 ---
 
@@ -141,7 +144,7 @@ pub struct SkillManifest {
 ```
 effective_tools(task, candidates, via_skill) =
       candidates                                   // 检索召回
-    ∩ catalog_allowed                              // 本地 CapabilityCatalog(内核所有)
+    ∩ catalog_allowed                              // catalog 有【已知】capability 的工具;Unknown 默认不计入(fail-closed 剔除,见 C.6)
     ∩ delegation_envelope(task)                    // = task.grant.map_or(ALL, |g| g.tool_grants)
                                                    //   ↑ None → ALL(无委派=放开,不是空集!与其他项收窄语义相反,写死在公式层)
     ∩ { t | risk(t) ≤ ceiling(via_skill) }         // ceiling = if via_skill { High } else { Low }(常量,与 axes 无关)
@@ -171,7 +174,10 @@ pub struct DiscoveredTool {
 
 ```rust
 impl CapabilityCatalog {
-    fn capability_of(&self, function_name: &str) -> Option<ConnectorCapability>; // 无 → 未知 → L3 审批
+    fn capability_of(&self, function_name: &str) -> Option<ConnectorCapability>;
+    // 返回 None = Unknown。Unknown 的处置(L3 审批等)是 SP2 dispatch 入口的职责,不是 SP1。
+    // SP1 的 C.4 交集里,Unknown 默认【不计入 catalog_allowed】→ 默认剔除(fail-closed),保持纯同步过滤,
+    // 不引入"等审批"这种异步暂停状态(那会破坏 B 节的同步确定性转移)。
     fn risk_of(&self, function_name: &str) -> Risk;
     fn is_core(&self, function_name: &str) -> bool;   // core = 见 D.6 定义
     /// 逻辑名 → 本地命名空间全名;未解析的丢弃 + append trace 节点(安全事件,见 D.4)
@@ -185,6 +191,8 @@ impl CapabilityCatalog {
 tool_index (function_name PK, source, description, axes, embedding BLOB)
 skill_index(skill_id PK, description, axes, requested_tools, embedding BLOB)
 ```
+
+> `skill_index.requested_tools` 存的是作者写的**逻辑名**(`pg_query`),**绝不存 `resolve()` 结果** —— 解析依赖本地 catalog 当前状态(会变),固化进索引会在 catalog 更新后 stale。解析永远运行时做(D.4)。
 
 ### C.8 检索器(单组件,两 entry point 共用同一策略过滤)
 
@@ -227,7 +235,9 @@ fn ceiling(via_skill: bool) -> Risk { if via_skill { Risk::High } else { Risk::L
 
 ### D.5 embedding 本地起 → 常驻
 
-独立 `llama-server --embedding` 起一个**小模型**(bge-m3 ~600MB 级),**随 app 常驻**(注册批量 embed + 每次查询都要它,按需起会每任务冷启延迟)。VRAM:主模型 Qwen ~20GB + embedding <1GB,24GB 容得下。
+独立 `llama-server --embedding` 起一个**小模型**(如 bge-m3,轻、中英混合,适合学件描述),**随 app 常驻**(注册批量 embed + 每次查询都要它,按需起会每任务冷启延迟)。
+
+> **SP1 与主模型无关**:它只要求模型能产出 `IntentSignal`,不关心主模型是谁(可插拔)。embedding 模型与主模型的 VRAM 预算是部署期配置,不属本 spec —— 写死具体型号/显存只会让 spec 在换模型后显得过期。
 
 ### D.6 `core` 定义 + 存储位
 
@@ -277,7 +287,7 @@ fn ceiling(via_skill: bool) -> Risk { if via_skill { Risk::High } else { Risk::L
 3. **bypass ceiling=Low 常量**:无 Skill 背书碰不到高危(C.4 / D.1)。
 4. **控制权在 Kernel**:是否检索/重试/重检索/终止全确定性,模型决策面仅 4 个内容项(B.2/B.3)。
 5. **终止权在 Kernel**:结束由 audit 派生证据或预算归零,非模型自述(B.3 + E 集成测试)。
-6. **全可审计**:ledger 扣减、resolve 丢弃都进 trace(B.1/D.4)。
+6. **全可审计**:ledger 扣减、resolve 丢弃、**终止原因**(`Completed/BudgetExhausted/StepExhausted`)都进 trace(B.1/B.3/D.4)。终止原因必须可见,E 测试才能断言"是 kernel 预算耗尽节点而非模型自述"。
 
 ---
 

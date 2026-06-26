@@ -942,16 +942,27 @@ fn mcp_config_path() -> PathBuf {
         .join("servers.json")
 }
 
-/// The seed config written on first run: baostock as the first stdio server.
+/// The seed config written on first run: baostock (免 key A股行情) + the read-only PG quant
+/// library (needs PG_PASSWORD in the environment; connects lazily, fails gracefully without it).
 fn default_mcp_config_json() -> Value {
-    json!({"servers": [{
-        "id": "mcp:baostock",
-        "transport": "stdio",
-        "command": "python",
-        "args": ["mcp/baostock_mcp.py"],
-        "enabled": true,
-        "read_only": true
-    }]})
+    json!({"servers": [
+        {
+            "id": "mcp:baostock",
+            "transport": "stdio",
+            "command": "python",
+            "args": ["mcp/baostock_mcp.py"],
+            "enabled": true,
+            "read_only": true
+        },
+        {
+            "id": "mcp:pg",
+            "transport": "stdio",
+            "command": "python",
+            "args": ["mcp/pg_mcp.py"],
+            "enabled": true,
+            "read_only": true
+        }
+    ]})
 }
 
 /// Load the MCP server registry, writing the default on first run. An unparseable file is

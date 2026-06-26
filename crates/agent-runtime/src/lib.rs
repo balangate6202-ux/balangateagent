@@ -15,6 +15,7 @@
 //!   multi-agent delegation packs (not yet implemented).
 
 // --- Core base (always compiled) ---
+pub mod adapters;
 pub mod agent;
 pub mod tool_adapter;
 pub mod catalog;
@@ -66,6 +67,7 @@ pub mod delegation;
 
 // --- Core base re-exports ---
 pub use catalog::{CapabilityCatalog, effective_tools};
+pub use adapters::mcp_adapter::McpToolAdapter;
 pub use tool_adapter::{DiscoveredTool, ToolAdapter, discover_all};
 pub use agent::{
     AgentOutcome, AgentSession, CompletionEvidence, DispatchRecord, register_plan_control_tools,

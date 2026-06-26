@@ -10,12 +10,27 @@ export function SettingsView() {
   const [model, setModel] = useState("");
   const [pgSet, setPgSet] = useState(null); // null=加载中
   const [copied, setCopied] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [test, setTest] = useState(null); // { ok, detail } | null
 
   const refresh = () => {
     invoke("model_status").then((s) => setModel(s.label)).catch(() => {});
     invoke("env_status").then((s) => setPgSet(!!s.pg_password_set)).catch(() => setPgSet(false));
   };
   useEffect(refresh, []);
+
+  // Real connectivity test through mcp:pg (works for env var OR pgpass file).
+  function testPg() {
+    setTesting(true);
+    setTest(null);
+    invoke("test_pg")
+      .then((r) => setTest(r))
+      .catch((e) => setTest({ ok: false, detail: String(e) }))
+      .finally(() => {
+        setTesting(false);
+        refresh();
+      });
+  }
 
   const cmd = 'setx PG_PASSWORD "你的PG密码"';
   function copyCmd() {
@@ -52,7 +67,15 @@ export function SettingsView() {
           <li>${t("set_pg_step3")}</li>
         </ol>
         <p class="settings-note">${t("set_pg_file")}</p>
-        <button class="settings-refresh" onClick=${refresh}>${t("set_recheck")}</button>
+        <button class="settings-refresh" disabled=${testing} onClick=${testPg}>
+          ${testing ? t("set_testing") : t("set_test")}
+        </button>
+        ${test
+          ? html`<div class=${"settings-test " + (test.ok ? "ok" : "bad")}>
+              ${test.ok ? t("set_pg_connected") : t("set_pg_failed")}
+              ${test.detail ? html`<pre>${String(test.detail).slice(0, 400)}</pre>` : ""}
+            </div>`
+          : ""}
       </div>
     </div>
   `;

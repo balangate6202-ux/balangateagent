@@ -199,3 +199,7 @@ button:disabled { background: #3a3d46; color: var(--muted); cursor: default; }
 .settings-cmd { background: #1b1c21; border: 1px solid var(--border); border-radius: 5px; padding: 2px 8px; font-family: ui-monospace, monospace; margin: 0 6px; }
 .settings-copy, .settings-refresh { margin-top: 0; padding: 4px 10px; font-size: 12px; }
 .settings-refresh { margin-top: 8px; background: #3a3d46; }
+.settings-test { margin-top: 10px; font-size: 13px; }
+.settings-test.ok { color: var(--ok); }
+.settings-test.bad { color: var(--bad); }
+.settings-test pre { white-space: pre-wrap; word-break: break-word; color: var(--muted); margin: 6px 0 0; font-size: 12px; }

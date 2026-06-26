@@ -90,6 +90,37 @@ fn env_status() -> Value {
     })
 }
 
+/// Actually test the PG connection through the connected mcp:pg server (runs `select 1`), so
+/// the settings page reflects real connectivity — works whether the password came from the
+/// PG_PASSWORD env var or the standard pgpass file. Never sees the password itself.
+#[tauri::command]
+async fn test_pg(state: State<'_, AppState>) -> Result<Value, String> {
+    let (server_id, transport) = {
+        let mcp = state.mcp.lock().await;
+        let conn = mcp
+            .iter()
+            .find(|c| c.server_id == "mcp:pg")
+            .ok_or("mcp:pg 未连接(检查 servers.json 里它是否 enabled)")?;
+        (conn.server_id.clone(), conn.transport.clone())
+    };
+    let executor = McpExecutor::new(server_id.clone(), transport);
+    match executor
+        .execute(&server_id, "pg_query", &json!({"sql": "select 1"}))
+        .await
+    {
+        Ok(value) => {
+            let text = value
+                .pointer("/content/0/text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            // pg_query success serializes {"columns":...,"rows":[[1]],...}.
+            Ok(json!({"ok": text.contains("\"rows\""), "detail": text}))
+        }
+        Err(error) => Ok(json!({"ok": false, "detail": error})),
+    }
+}
+
 /// The model's load/ready status, for the UI to show "loading / ready".
 #[tauri::command]
 fn model_status(state: State<'_, AppState>) -> Value {
@@ -1226,6 +1257,7 @@ fn main() {
             list_mcp,
             model_status,
             env_status,
+            test_pg,
             approve_plan,
             reject_plan
         ])

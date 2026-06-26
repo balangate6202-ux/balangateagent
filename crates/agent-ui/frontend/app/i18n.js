@@ -15,6 +15,7 @@ const STRINGS = {
     set_pg_step1: "① 在 cmd/PowerShell 运行:", set_pg_step2: "② 完全关闭并重新打开本程序(setx 只对新进程生效)",
     set_pg_step3: "③ 回到「🔌 MCP」页确认 mcp:pg 已连,或在对话里问\"用 pg_tables 列表\"",
     set_pg_file: "或者用文件(免环境变量,libpq 自动读):新建 %APPDATA%\\postgresql\\pgpass.conf,写一行 localhost:5432:eastmoney:postgres:你的密码 —— 同样不经过 agent。",
+    set_test: "测试 PG 连接", set_testing: "测试中…", set_pg_connected: "✓ 连接成功,能查到数据", set_pg_failed: "✗ 连接失败:",
   },
   en: {
     chat: "Chat", workflow: "Workflow", collab: "Collab", skills: "Skills", mcp: "MCP", settings: "Settings",
@@ -31,6 +32,7 @@ const STRINGS = {
     set_pg_step1: "① Run in cmd/PowerShell:", set_pg_step2: "② Fully close and reopen this app (setx only affects new processes)",
     set_pg_step3: "③ Check 🔌 MCP for mcp:pg connected, or ask 'list tables with pg_tables' in chat",
     set_pg_file: "Or use a file (no env var; libpq reads it automatically): create %APPDATA%\\postgresql\\pgpass.conf with a line localhost:5432:eastmoney:postgres:your_password — also never through the agent.",
+    set_test: "Test PG connection", set_testing: "Testing…", set_pg_connected: "✓ Connected — data reachable", set_pg_failed: "✗ Connection failed:",
   },
 };
 

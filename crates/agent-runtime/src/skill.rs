@@ -15,16 +15,13 @@ use crate::prompt::{PromptAssembler, PromptFragment};
 /// A local skill definition.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct SkillManifest {
-    #[serde(default)]
     pub id: String,
-    #[serde(default)]
     pub version: String,
     #[serde(default)]
     pub fragments: Vec<PromptFragment>,
     #[serde(default)]
     pub tool_grants: Vec<String>,
     /// Hex SHA-256 over the manifest's canonical content (see `compute_checksum`).
-    #[serde(default)]
     pub checksum: String,
     /// requested subset, upper bound on intent, NOT a grant. 作者写的【逻辑/裸名】。
     /// 实际可达由 catalog.resolve + effective_tools 交集决定(spec C.3/C.4)。只能收窄。

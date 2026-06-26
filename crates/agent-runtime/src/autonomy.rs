@@ -312,7 +312,8 @@ where
                     crate::agent::AgentOutcome::Responded { .. } => StepOutcome::Completed {
                         evidence: StepEvidence::from(&outcome.completion_evidence()),
                     },
-                    crate::agent::AgentOutcome::AwaitingApproval { .. } => StepOutcome::Paused,
+                    crate::agent::AgentOutcome::AwaitingApproval { .. }
+                    | crate::agent::AgentOutcome::PlanProposed { .. } => StepOutcome::Paused,
                     crate::agent::AgentOutcome::Failed { reason, .. } => StepOutcome::Failed {
                         reason: reason.clone(),
                     },

@@ -238,6 +238,20 @@ where
             .await?;
             Ok(true)
         }
+        AgentOutcome::PlanProposed { plan, .. } => {
+            // The session paused awaiting a human plan decision (approve_plan/reject_plan).
+            // No dedicated wire event yet; surface the plan as a log and keep the
+            // connection open rather than completing the task.
+            write_event(
+                writer,
+                &ServerEvent::Log {
+                    level: "plan".to_owned(),
+                    message: plan.clone(),
+                },
+            )
+            .await?;
+            Ok(false)
+        }
     }
 }
 

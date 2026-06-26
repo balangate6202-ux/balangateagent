@@ -17,8 +17,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::checkpoint::Checkpoint;
-use crate::dispatch::{Dispatch, ToolExecutor, ToolRegistry, dispatch_tool_call};
+use crate::dispatch::{Dispatch, ToolExecutor, ToolRegistry, ToolSpec, dispatch_tool_call};
 use crate::model::{ChatMessage, Model, TokenSink, WireToolCall};
+use crate::todo::parse_todo_write_args;
 
 const MAX_TURNS: u32 = 12;
 
@@ -57,6 +58,14 @@ pub enum AgentOutcome {
         state: TaskState,
         audit: Vec<DispatchRecord>,
     },
+    /// The model submitted a plan via `exit_plan_mode` and is waiting for a human to
+    /// `approve_plan`/`reject_plan`. Carries the proposed plan text and the current todos.
+    PlanProposed {
+        plan: String,
+        todos: Vec<crate::todo::TodoItem>,
+        state: TaskState,
+        audit: Vec<DispatchRecord>,
+    },
 }
 
 /// Objective evidence for a completion, derived from the audit — not the model's word.
@@ -74,7 +83,8 @@ impl AgentOutcome {
         match self {
             AgentOutcome::Responded { audit, .. }
             | AgentOutcome::AwaitingApproval { audit, .. }
-            | AgentOutcome::Failed { audit, .. } => audit,
+            | AgentOutcome::Failed { audit, .. }
+            | AgentOutcome::PlanProposed { audit, .. } => audit,
         }
     }
 
@@ -134,6 +144,15 @@ pub struct AgentSession<M, E> {
     /// the grant's tool set, budget, and status.
     #[cfg(feature = "collaboration-pack")]
     delegation: Option<crate::delegation::DelegationContext>,
+    /// Plan Mode: while true, side-effecting tools are withheld (denied) so the model
+    /// can only read and plan until its plan is approved.
+    planning_only: bool,
+    /// The current todo list, rewritten wholesale by the `todo_write` control tool.
+    todos: Vec<crate::todo::TodoItem>,
+    /// The plan submitted via `exit_plan_mode`, pending human approval.
+    proposed_plan: Option<String>,
+    /// True between `exit_plan_mode` and `approve_plan`/`reject_plan`.
+    awaiting_plan_approval: bool,
 }
 
 impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
@@ -191,6 +210,10 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
             streaming: true,
             #[cfg(feature = "collaboration-pack")]
             delegation: None,
+            planning_only: false,
+            todos: Vec::new(),
+            proposed_plan: None,
+            awaiting_plan_approval: false,
         }
     }
 
@@ -270,11 +293,52 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
             streaming: true,
             #[cfg(feature = "collaboration-pack")]
             delegation: None,
+            planning_only: false,
+            todos: Vec::new(),
+            proposed_plan: None,
+            awaiting_plan_approval: false,
         }
     }
 
     /// Resume driving a restored session from where its checkpoint left off.
     pub async fn resume(&mut self) -> Result<AgentOutcome> {
+        self.drive().await
+    }
+
+    /// Enter (or leave) Plan Mode. While on, side-effecting tools are withheld and the
+    /// model is steered toward read-only research plus the two plan-control tools.
+    pub fn set_planning_mode(&mut self, on: bool) {
+        self.planning_only = on;
+    }
+
+    /// The current todo list, as last rewritten by the model's `todo_write` tool.
+    pub fn todos(&self) -> &[crate::todo::TodoItem] {
+        &self.todos
+    }
+
+    /// Approve the proposed plan: leave planning mode and resume execution.
+    pub async fn approve_plan(&mut self) -> Result<AgentOutcome> {
+        if !self.awaiting_plan_approval {
+            bail!("no plan is awaiting approval");
+        }
+        self.awaiting_plan_approval = false;
+        self.planning_only = false;
+        self.proposed_plan = None;
+        self.transcript
+            .push(ChatMessage::new("user", "计划已批准,按计划执行。"));
+        self.drive().await
+    }
+
+    /// Reject the proposed plan: stay in planning mode, ask for a revised plan.
+    pub async fn reject_plan(&mut self, reason: &str) -> Result<AgentOutcome> {
+        if !self.awaiting_plan_approval {
+            bail!("no plan is awaiting approval");
+        }
+        self.awaiting_plan_approval = false;
+        self.transcript.push(ChatMessage::new(
+            "user",
+            format!("计划被拒绝:{reason}。请修改计划后再用 exit_plan_mode 提交。"),
+        ));
         self.drive().await
     }
 
@@ -420,6 +484,78 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
                     self.pending.pop_front();
                     self.record_dispatch(&call, Dispatch::Denied { reason });
                     continue;
+                }
+                // Plan-Mode control tools are handled inside the loop and never routed
+                // to an executor. Parse arguments like `execute_authorized` does.
+                let parsed_args = if call.function.arguments.trim().is_empty() {
+                    Ok(Value::Object(serde_json::Map::new()))
+                } else {
+                    serde_json::from_str::<Value>(&call.function.arguments)
+                };
+                if call.function.name == "todo_write" {
+                    self.pending.pop_front();
+                    let dispatch = match &parsed_args {
+                        Ok(args) => match parse_todo_write_args(args) {
+                            Ok(todos) => {
+                                self.todos = todos;
+                                Dispatch::Executed {
+                                    result: json!({ "ok": true, "todos": self.todos }),
+                                }
+                            }
+                            Err(reason) => Dispatch::Denied { reason },
+                        },
+                        Err(error) => Dispatch::Denied {
+                            reason: format!("arguments are not valid JSON: {error}"),
+                        },
+                    };
+                    self.record_dispatch(&call, dispatch);
+                    continue;
+                }
+                if call.function.name == "exit_plan_mode" {
+                    self.pending.pop_front();
+                    let plan = parsed_args
+                        .ok()
+                        .as_ref()
+                        .and_then(|args| args.get("plan"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    self.proposed_plan = Some(plan.clone());
+                    self.awaiting_plan_approval = true;
+                    let (tool, action) = self.tool_action(&call);
+                    self.audit.push(DispatchRecord {
+                        call_id: call.id.clone(),
+                        tool,
+                        action,
+                        decision: "executed".into(),
+                        detail: "plan proposed".into(),
+                    });
+                    self.transcript.push(ChatMessage::tool_result(
+                        &call.id,
+                        json!({ "ok": true, "plan_submitted": true }).to_string(),
+                    ));
+                    return Ok(AgentOutcome::PlanProposed {
+                        plan,
+                        todos: self.todos.clone(),
+                        state: self.state,
+                        audit: self.audit.clone(),
+                    });
+                }
+                // Plan-mode gate: while planning, withhold side-effecting tools until the
+                // plan is approved. Read-only tools and the control tools still run.
+                if self.planning_only {
+                    if let Some(spec) = self.registry.get(&call.function.name)
+                        && spec.is_side_effecting()
+                    {
+                        self.pending.pop_front();
+                        self.record_dispatch(
+                            &call,
+                            Dispatch::Denied {
+                                reason: "处于计划模式:先用 exit_plan_mode 提交计划并获批准后再执行有副作用的操作".into(),
+                            },
+                        );
+                        continue;
+                    }
                 }
                 let dispatch =
                     dispatch_tool_call(&call.function, &self.registry, &self.executor, None).await;
@@ -615,4 +751,28 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
             audit: self.audit.clone(),
         }
     }
+}
+
+/// Register the two Plan-Mode control tools so the model may emit them. They are
+/// intercepted in-session; capability is read-only (no executor, no side effect).
+pub fn register_plan_control_tools(registry: &mut ToolRegistry) {
+    let read_only = Some(agent_core::ConnectorCapability::read_only());
+    registry.register(ToolSpec {
+        function_name: "todo_write".into(),
+        tool: "plan".into(),
+        action: "todo_write".into(),
+        description: "维护任务清单:每次传入完整的 todos 数组(content + status: pending/in_progress/completed)。多步任务必先用它列计划。".into(),
+        capability: read_only,
+        uses_workspace: false,
+        parameters_schema: serde_json::json!({"type":"object","properties":{"todos":{"type":"array","items":{"type":"object","properties":{"content":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","completed"]}},"required":["content","status"]}}},"required":["todos"]}),
+    });
+    registry.register(ToolSpec {
+        function_name: "exit_plan_mode".into(),
+        tool: "plan".into(),
+        action: "exit_plan_mode".into(),
+        description: "把计划提交给用户审批。plan 为 markdown 计划正文。用户批准后才会执行有副作用的步骤。".into(),
+        capability: read_only,
+        uses_workspace: false,
+        parameters_schema: serde_json::json!({"type":"object","properties":{"plan":{"type":"string"}},"required":["plan"]}),
+    });
 }

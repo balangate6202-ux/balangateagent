@@ -60,7 +60,9 @@ pub mod collaboration;
 pub mod delegation;
 
 // --- Core base re-exports ---
-pub use agent::{AgentOutcome, AgentSession, CompletionEvidence, DispatchRecord};
+pub use agent::{
+    AgentOutcome, AgentSession, CompletionEvidence, DispatchRecord, register_plan_control_tools,
+};
 pub use checkpoint::Checkpoint;
 pub use component::{
     Component, ComponentKind, ComponentRegistry, ComponentSpec, ComponentView, Port,

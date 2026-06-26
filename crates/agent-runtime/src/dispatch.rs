@@ -44,6 +44,18 @@ pub struct ToolSpec {
     pub parameters_schema: Value,
 }
 
+impl ToolSpec {
+    /// True when this tool can change state outside the process (write / external side
+    /// effect), so Plan Mode must withhold it until the plan is approved. Unknown
+    /// capability is treated as side-effecting (fail-closed).
+    pub fn is_side_effecting(&self) -> bool {
+        match self.capability {
+            Some(cap) => !cap.declared_read_only || cap.has_external_side_effect,
+            None => true,
+        }
+    }
+}
+
 /// The set of tools exposed to the model, plus the authorized workspace root.
 #[derive(Debug, Clone, Default)]
 pub struct ToolRegistry {

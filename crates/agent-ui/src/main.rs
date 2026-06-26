@@ -190,6 +190,7 @@ async fn chat(state: State<'_, AppState>, message: String) -> Result<String, Str
         AgentOutcome::AwaitingApproval { .. } => {
             "这个请求需要有副作用的操作,请在「工作流」视图中执行(那里有逐节点审批)。".to_owned()
         }
+        AgentOutcome::PlanProposed { plan, .. } => plan,
         AgentOutcome::Failed { reason, .. } => return Err(reason),
     };
     // Record the exchange: in-memory + persisted to disk (survives restarts).
@@ -401,6 +402,9 @@ async fn emit_outcome(app: &AppHandle, state: &AppState, outcome: &AgentOutcome)
             let mut card_value = card_to_value(card);
             card_value["approval_id"] = json!(approval_id);
             json!({"type":"approval_request","approval_id": approval_id, "card": card_value})
+        }
+        AgentOutcome::PlanProposed { plan, todos, .. } => {
+            json!({"type":"plan_proposed","plan": plan, "todos": todos})
         }
         AgentOutcome::Failed { reason, .. } => json!({"type":"error","message":reason}),
     };

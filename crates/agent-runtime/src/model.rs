@@ -317,9 +317,9 @@ impl LlamaProvider {
         Self {
             client: reqwest::ClientBuilder::new()
                 .no_proxy()
-                // A single turn shouldn't take minutes; cap it so a hung generation surfaces as
-                // an error instead of an endless "思考中…".
-                .timeout(std::time::Duration::from_secs(180))
+                // Generous per-request cap: a 35B generating a long report can take minutes, so
+                // only a truly hung generation (10+ min) errors out instead of hanging forever.
+                .timeout(std::time::Duration::from_secs(600))
                 .build()
                 .expect("local model HTTP client configuration is valid"),
             endpoint: endpoint.into().trim_end_matches('/').to_owned(),

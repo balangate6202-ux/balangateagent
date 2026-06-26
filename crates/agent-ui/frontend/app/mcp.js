@@ -38,9 +38,15 @@ export function McpView() {
         (s) => html`
           <div class="mcp-server" key=${s.server_id}>
             <div class="mcp-server-head">
-              <span class="mcp-dot connected"></span>
+              <span class=${"mcp-dot" + (s.connected ? " connected" : "")}></span>
               <span class="mcp-name">${s.server_id}</span>
-              <span class="mcp-count">${s.tool_count} ${t("mcp_tools")}</span>
+              <span class="mcp-count">
+                ${s.connected
+                  ? `${s.tool_count} ${t("mcp_tools")}`
+                  : s.enabled
+                    ? t("mcp_connecting")
+                    : t("mcp_disabled")}
+              </span>
             </div>
             <ul class="mcp-tools">
               ${(s.tools || []).map(

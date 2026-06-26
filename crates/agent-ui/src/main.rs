@@ -64,8 +64,9 @@ struct AppState {
     /// On-disk JSONL persistence for the 对话 transcript (cross-session memory).
     conversation: ConversationStore,
     /// Connected MCP servers (e.g. baostock), populated in `setup`. Their tools are added to
-    /// 对话/工作流 and routed to a shared transport. Empty until/unless connection succeeds.
-    mcp: Mutex<Vec<McpConn>>,
+    /// 对话/工作流 and routed to a shared transport. `Arc` so the mcp-admin tool executor can
+    /// reconnect and swap the live set when the agent enables/disables a server via 对话.
+    mcp: Arc<Mutex<Vec<McpConn>>>,
     /// 对话 session kept alive only while a proposed plan awaits approval.
     chat_session: Mutex<Option<HostSession>>,
 }
@@ -130,6 +131,69 @@ impl<E: ToolExecutor + Send + Sync> ToolExecutor for Bounded<E> {
     }
 }
 
+/// 对话里管理 MCP 的执行器:`mcp_list`(只读)+ `mcp_set_enabled`(写 servers.json + 重连)。
+/// 重连后换掉共享的连接集,下次对话即生效。set_enabled 是有副作用动作 → 由门控/计划模式审批。
+struct McpAdminExecutor {
+    mcp: Arc<Mutex<Vec<McpConn>>>,
+}
+
+impl ToolExecutor for McpAdminExecutor {
+    fn execute(
+        &self,
+        tool: &str,
+        action: &str,
+        parameters: &Value,
+    ) -> impl std::future::Future<Output = Result<Value, String>> + Send {
+        let known = tool == "mcp_admin";
+        let action = action.to_owned();
+        let params = parameters.clone();
+        let mcp = self.mcp.clone();
+        async move {
+            if !known {
+                return Err(format!("unsupported tool {tool:?}"));
+            }
+            match action.as_str() {
+                "list" => {
+                    let connected: Vec<String> =
+                        mcp.lock().await.iter().map(|c| c.server_id.clone()).collect();
+                    let servers: Vec<Value> = load_or_init_mcp_config()
+                        .iter()
+                        .map(|cfg| {
+                            json!({
+                                "id": cfg.id,
+                                "transport": cfg.transport,
+                                "enabled": cfg.enabled,
+                                "connected": connected.contains(&cfg.id),
+                            })
+                        })
+                        .collect();
+                    Ok(json!({ "servers": servers }))
+                }
+                "set_enabled" => {
+                    let id = params
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .ok_or("missing string \"id\"")?;
+                    let enabled = params
+                        .get("enabled")
+                        .and_then(Value::as_bool)
+                        .ok_or("missing boolean \"enabled\"")?;
+                    if !set_server_enabled_in_config(id, enabled) {
+                        return Err(format!("no configured MCP server with id {id:?}"));
+                    }
+                    // Reconnect from the updated config and swap the live set (next 对话 sees it).
+                    let conns = connect_mcp_servers().await;
+                    let connected_now: Vec<String> =
+                        conns.iter().map(|c| c.server_id.clone()).collect();
+                    *mcp.lock().await = conns;
+                    Ok(json!({"ok": true, "id": id, "enabled": enabled, "connected_now": connected_now}))
+                }
+                other => Err(format!("unknown mcp_admin action {other:?}")),
+            }
+        }
+    }
+}
+
 /// 对话用的**只读对话工具**:取日期 + 联网搜索。**不含文件/Shell**——它们指向 app 自身源码目录、
 /// 对一般对话无意义,且读到大文件会撑爆上下文(见 280k token 溢出);文件/Shell 归「工作流」+ 审批。
 /// 两者皆 L1,agent 循环自动执行、不打断用户。
@@ -156,6 +220,29 @@ fn build_chat_registry() -> ToolRegistry {
             capability: read_only,
             uses_workspace: false,
             parameters_schema: json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}),
+        })
+        .register(ToolSpec {
+            function_name: "mcp_list".into(),
+            tool: "mcp_admin".into(),
+            action: "list".into(),
+            description: "列出已配置的 MCP 服务器及其启用/连接状态。用户问\"有哪些 MCP/工具\"时用。".into(),
+            capability: read_only,
+            uses_workspace: false,
+            parameters_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
+        })
+        .register(ToolSpec {
+            function_name: "mcp_set_enabled".into(),
+            tool: "mcp_admin".into(),
+            action: "set_enabled".into(),
+            description: "启用或禁用一个已配置的 MCP 服务器(写配置并重连)。有副作用,需用户批准:\
+                建议在计划模式下提议后由用户确认。".into(),
+            // 启用 = 连接新能力源(可能开进程/连网络)→ 标记外部副作用,强制走审批。
+            capability: Some(ConnectorCapability {
+                declared_read_only: false,
+                has_external_side_effect: true,
+            }),
+            uses_workspace: false,
+            parameters_schema: json!({"type":"object","properties":{"id":{"type":"string"},"enabled":{"type":"boolean"}},"required":["id","enabled"]}),
         });
     agent_runtime::register_plan_control_tools(&mut registry);
     registry
@@ -202,6 +289,13 @@ async fn chat(
             Bounded {
                 inner: SearchExecutor::new(web_search),
                 max_chars: 24_000,
+            },
+        )
+        // MCP 管理(列出 / 启用禁用);set_enabled 有副作用,经门控/计划模式审批。
+        .route(
+            "mcp_admin",
+            McpAdminExecutor {
+                mcp: state.mcp.clone(),
             },
         );
     // Add any connected MCP servers (e.g. baostock 股票数据) as gated tools. Capability comes
@@ -361,22 +455,29 @@ fn list_providers(state: State<'_, AppState>) -> Vec<Value> {
         .collect()
 }
 
-/// Read-only: the connected MCP servers and their discovered tools, for the MCP management
-/// view. Tool capability/risk is kernel-owned and not exposed here as declarable.
+/// Read-only: every **configured** MCP server (enabled or not) with its connection state and,
+/// when connected, its discovered tools — for the MCP management view. Tool capability/risk is
+/// kernel-owned and not exposed here as declarable.
 #[tauri::command]
 async fn list_mcp(state: State<'_, AppState>) -> Result<Value, String> {
     let mcp = state.mcp.lock().await;
-    let servers: Vec<Value> = mcp
+    let servers: Vec<Value> = load_or_init_mcp_config()
         .iter()
-        .map(|conn| {
+        .map(|cfg| {
+            let conn = mcp.iter().find(|c| c.server_id == cfg.id);
             json!({
-                "server_id": conn.server_id,
-                "tool_count": conn.tools.len(),
+                "server_id": cfg.id,
+                "enabled": cfg.enabled,
+                "connected": conn.is_some(),
+                "tool_count": conn.map(|c| c.tools.len()).unwrap_or(0),
                 "tools": conn
-                    .tools
-                    .iter()
-                    .map(|tool| json!({"name": tool.name, "description": tool.description}))
-                    .collect::<Vec<_>>(),
+                    .map(|c| {
+                        c.tools
+                            .iter()
+                            .map(|tool| json!({"name": tool.name, "description": tool.description}))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default(),
             })
         })
         .collect();
@@ -840,6 +941,40 @@ fn load_or_init_mcp_config() -> Vec<McpServerConfig> {
         .unwrap_or_default()
 }
 
+/// Flip a configured server's `enabled` flag in servers.json, preserving everything else.
+/// Returns whether a server with that id was found.
+fn set_server_enabled_in_config(id: &str, enabled: bool) -> bool {
+    let path = mcp_config_path();
+    let mut value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or_else(default_mcp_config_json);
+    // The model often drops the "mcp:" prefix ("baostock" vs "mcp:baostock"); match either way.
+    let norm = |s: &str| s.strip_prefix("mcp:").unwrap_or(s).to_owned();
+    let want = norm(id);
+    let mut found = false;
+    if let Some(servers) = value.get_mut("servers").and_then(Value::as_array_mut) {
+        for server in servers.iter_mut() {
+            if server
+                .get("id")
+                .and_then(Value::as_str)
+                .map(|sid| norm(sid) == want)
+                .unwrap_or(false)
+            {
+                server["enabled"] = json!(enabled);
+                found = true;
+            }
+        }
+    }
+    if found {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap_or_default());
+    }
+    found
+}
+
 /// Resolve a relative file argument (e.g. a bundled `mcp/foo.py`) against the cwd, then the
 /// exe dir, so a packaged app finds bundled scripts. Non-path args (flags) pass through.
 fn resolve_mcp_arg(arg: &str) -> String {
@@ -983,7 +1118,7 @@ fn main() {
             // Cross-session 对话 memory: load the persisted transcript so a restart resumes it.
             chat_history: Mutex::new(conversation.load()),
             conversation,
-            mcp: Mutex::new(Vec::new()),
+            mcp: Arc::new(Mutex::new(Vec::new())),
             chat_session: Mutex::new(None),
         })
         .setup(move |app| {

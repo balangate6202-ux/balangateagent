@@ -156,3 +156,16 @@ button:disabled { background: #3a3d46; color: var(--muted); cursor: default; }
 .bubble.user { align-self: flex-end; background: #313a52; border: 1px solid #44507a; }
 .bubble.assistant { align-self: flex-start; background: #23252c; border: 1px solid var(--border); }
 .bubble.error { align-self: flex-start; background: #2a1d20; border: 1px solid var(--bad); color: #f2c2c8; }
+
+.plan-card { align-self: flex-start; max-width: 88%; background: #1f2233; border: 1px solid #3b4566; border-radius: 12px; padding: 10px 12px; }
+.plan-head { font-weight: 700; color: var(--accent); margin-bottom: 6px; }
+.plan-body { white-space: pre-wrap; word-break: break-word; line-height: 1.5; }
+.todos { list-style: none; padding: 0; margin: 8px 0; }
+.todo { display: flex; align-items: center; gap: 8px; padding: 2px 0; }
+.todo .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+.todo.in_progress .dot { background: var(--warn); }
+.todo.completed .dot { background: var(--ok); }
+.todo.completed { color: var(--muted); text-decoration: line-through; }
+.plan-actions { display: flex; gap: 8px; margin-top: 8px; }
+.plan-actions .reject { background: var(--bad); }
+.plan-toggle { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); }

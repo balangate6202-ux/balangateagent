@@ -7,6 +7,7 @@ const STRINGS = {
     placeholder: "描述一个交给智能体的任务…", ready: "就绪", running: "运行中…",
     await_approval: "等待审批", status: "状态", task: "任务", answer: "回答", error: "错误",
     cancelled: "已取消", coming: "即将推出",
+    plan_mode: "计划模式", plan_title: "建议的计划", approve_plan: "批准执行", reject_plan: "拒绝", reject_reason: "说说哪里要改…",
   },
   en: {
     chat: "Chat", workflow: "Workflow", collab: "Collab", skills: "Skills", mcp: "MCP", settings: "Settings",
@@ -15,6 +16,7 @@ const STRINGS = {
     placeholder: "Describe a task for the agent…", ready: "Ready", running: "Running…",
     await_approval: "Awaiting approval", status: "Status", task: "Task", answer: "Answer", error: "Error",
     cancelled: "Cancelled", coming: "Coming soon",
+    plan_mode: "Plan mode", plan_title: "Proposed plan", approve_plan: "Approve", reject_plan: "Reject", reject_reason: "What should change…",
   },
 };
 

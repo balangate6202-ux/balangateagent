@@ -770,7 +770,8 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
     /// preserves assistant/tool pairing, which the chat API requires. The system prompt and
     /// the original user turn are never removed.
     fn bound_transcript(&mut self) {
-        const MAX_TRANSCRIPT_TOKENS: usize = 40_000;
+        // Headroom under the 128k model context (leaves room for the next answer).
+        const MAX_TRANSCRIPT_TOKENS: usize = 100_000;
         loop {
             if crate::conversation::estimate_tokens(&self.transcript) <= MAX_TRANSCRIPT_TOKENS {
                 return;

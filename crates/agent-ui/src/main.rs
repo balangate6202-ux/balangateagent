@@ -915,7 +915,9 @@ fn discover_local_model() -> Option<LocalModelConfig> {
         server_bin,
         model_gguf,
         port: LOCAL_MODEL_PORT,
-        ctx_size: None,
+        // 128k context: the default (~65k) overflowed on large analysis inputs + multi-tool
+        // loops. Qwen3.x A3B (3B active, GQA) keeps the KV cache modest, so this is affordable.
+        ctx_size: Some(131_072),
         // A high layer count offloads all transformer layers to GPU on the prebuilt build
         // ("999" is accepted; "all" is not universally parsed).
         gpu_layers: Some("999".into()),

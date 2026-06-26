@@ -18,7 +18,7 @@ use std::time::Duration;
 use agent_core::{ApprovalCard, ConnectorCapability};
 use agent_runtime::search::{SearchExecutor, SearxngProvider, WebSearch};
 use agent_runtime::{
-    component_views, AgentOutcome, AgentSession, ComponentRegistry, ComponentView,
+    component_views, AgentOutcome, AgentSession, ChatMessage, ComponentRegistry, ComponentView,
     CompositeExecutor, Config, LlamaProvider, LocalModelConfig, LocalModelServer, ShellExecutor,
     TokenSink, ToolExecutor, ToolRegistry, ToolSpec, WorkspaceExecutor,
 };
@@ -56,7 +56,13 @@ struct AppState {
     model_label: String,
     /// Set true once the local server answers `/health` (model loaded).
     model_ready: Arc<AtomicBool>,
+    /// Bounded multi-turn chat memory: plain user/assistant text turns from 对话, oldest
+    /// trimmed past `CHAT_HISTORY_MAX` so the seeded prompt can't grow without limit.
+    chat_history: Mutex<Vec<ChatMessage>>,
 }
+
+/// Keep at most this many trailing chat messages (user+assistant) as 对话 memory.
+const CHAT_HISTORY_MAX: usize = 12;
 
 /// The model's load/ready status, for the UI to show "loading / ready".
 #[tauri::command]
@@ -145,14 +151,31 @@ async fn chat(state: State<'_, AppState>, message: String) -> Result<String, Str
         .route("web", SearchExecutor::new(web_search));
     let mut session = AgentSession::new(model, build_chat_registry(), executor);
     session.set_streaming(false);
-    match session.start(&message).await.map_err(|e| e.to_string())? {
-        AgentOutcome::Responded { response, .. } => Ok(response),
+    // Seed prior turns so follow-ups have context; history is plain text (no tool messages).
+    let history = state.chat_history.lock().await.clone();
+    let outcome = session
+        .start_with_history(history, &message)
+        .await
+        .map_err(|e| e.to_string())?;
+    let reply = match outcome {
+        AgentOutcome::Responded { response, .. } => response,
         // 只读工具不会触发审批;万一出现,引导用户去工作流执行有副作用的操作。
         AgentOutcome::AwaitingApproval { .. } => {
-            Ok("这个请求需要有副作用的操作,请在「工作流」视图中执行(那里有逐节点审批)。".into())
+            "这个请求需要有副作用的操作,请在「工作流」视图中执行(那里有逐节点审批)。".to_owned()
         }
-        AgentOutcome::Failed { reason, .. } => Err(reason),
+        AgentOutcome::Failed { reason, .. } => return Err(reason),
+    };
+    // Record the exchange and trim to the last CHAT_HISTORY_MAX messages.
+    {
+        let mut history = state.chat_history.lock().await;
+        history.push(ChatMessage::new("user", &message));
+        history.push(ChatMessage::new("assistant", &reply));
+        let len = history.len();
+        if len > CHAT_HISTORY_MAX {
+            history.drain(0..len - CHAT_HISTORY_MAX);
+        }
     }
+    Ok(reply)
 }
 
 /// Read-only: the component palette (each component's id/kind/kernel-risk/description).
@@ -602,6 +625,7 @@ fn main() {
             model_endpoint,
             model_label,
             model_ready,
+            chat_history: Mutex::new(Vec::new()),
         })
         .setup(move |_app| {
             // Poll /health in the background so the window shows immediately while the model

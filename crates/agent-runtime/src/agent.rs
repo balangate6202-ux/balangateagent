@@ -299,14 +299,26 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
 
     /// Begin the task and run until the first pause or terminal state.
     pub async fn start(&mut self, task: &str) -> Result<AgentOutcome> {
+        self.start_with_history(Vec::new(), task).await
+    }
+
+    /// Begin a task with prior conversation turns seeded before it, for multi-turn chat.
+    /// `history` should be plain user/assistant text messages (no tool-call/tool messages),
+    /// kept bounded by the caller so the prompt can't grow without limit.
+    pub async fn start_with_history(
+        &mut self,
+        history: Vec<ChatMessage>,
+        task: &str,
+    ) -> Result<AgentOutcome> {
         if self.state != TaskState::Planning {
             bail!("session has already started");
         }
         self.task = task.to_owned();
-        self.transcript = vec![
-            ChatMessage::new("system", self.system_prompt.clone()),
-            ChatMessage::new("user", task),
-        ];
+        let mut transcript = Vec::with_capacity(history.len() + 2);
+        transcript.push(ChatMessage::new("system", self.system_prompt.clone()));
+        transcript.extend(history);
+        transcript.push(ChatMessage::new("user", task));
+        self.transcript = transcript;
         self.state = transition(self.state, TaskEvent::Start).map_err(anyhow::Error::msg)?;
         self.drive().await
     }

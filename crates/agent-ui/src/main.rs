@@ -302,47 +302,21 @@ fn searxng_engines() -> Option<String> {
     )
 }
 
-/// 对话视图:**只读工具 agent**(自动用 取日期 / 读文件 / [后续]联网搜索 等只读工具作答)。
-/// 全是 L1,循环自动跑完不打断;写入/Shell 等危险操作不在此暴露,走「工作流」+ 审批。
-/// `plan_mode` 为 true 时,agent 会先提计划(PlanProposed)等待前端调用 approve_plan/reject_plan。
-#[tauri::command]
-async fn chat(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    message: String,
-    plan_mode: bool,
-) -> Result<Value, String> {
-    // 就绪门控:模型未真正就绪(权重加载或 slots 未起)时直接提示,避免 503 "Loading model"。
-    if !state.model_ready.load(Ordering::Relaxed) {
-        return Ok(json!({"kind":"text","text":"模型还在加载中,请稍候几秒再发送。"}));
-    }
-    let model = LlamaProvider::new(&state.model_endpoint, &state.model_label, 0.3);
+/// Build the 对话 read-only tool registry + executor (clock + web + mcp_admin + connected MCP
+/// servers). Shared by `chat` and each deep-task sub-step so they expose the same tools.
+async fn build_chat_tools(state: &AppState) -> (ToolRegistry, CompositeExecutor) {
     let web_search = WebSearch::new(vec![Box::new(SearxngProvider::new(
         searxng_endpoint(),
         searxng_engines(),
     ))]);
-    // 对话只挂只读对话工具(时钟 + 联网搜索);文件/Shell 不在此 → 不会读到大文件撑爆上下文。
     let mut registry = build_chat_registry();
     let mut executor = CompositeExecutor::new()
         .route("clock", ClockExecutor)
         .route(
             "web",
-            Bounded {
-                // Search snippets are short; a tight cap bounds the total when the model runs
-                // several searches in one analysis (K-line keeps the larger MCP cap below).
-                inner: SearchExecutor::new(web_search),
-                max_chars: 8_000,
-            },
+            Bounded { inner: SearchExecutor::new(web_search), max_chars: 8_000 },
         )
-        // MCP 管理(列出 / 启用禁用);set_enabled 有副作用,经门控/计划模式审批。
-        .route(
-            "mcp_admin",
-            McpAdminExecutor {
-                mcp: state.mcp.clone(),
-            },
-        );
-    // Add any connected MCP servers (e.g. baostock 股票数据) as gated tools. Capability comes
-    // from the local catalog (kernel red line), and a shared Arc transport is reused per call.
+        .route("mcp_admin", McpAdminExecutor { mcp: state.mcp.clone() });
     {
         let mcp = state.mcp.lock().await;
         for conn in mcp.iter() {
@@ -356,6 +330,31 @@ async fn chat(
             );
         }
     }
+    (registry, executor)
+}
+
+/// 对话视图:**只读工具 agent**(自动用 取日期 / 读文件 / [后续]联网搜索 等只读工具作答)。
+/// 全是 L1,循环自动跑完不打断;写入/Shell 等危险操作不在此暴露,走「工作流」+ 审批。
+/// `plan_mode` 为 true 时,agent 会先提计划(PlanProposed)等待前端调用 approve_plan/reject_plan。
+/// `deep` 为 true 时,走分块执行:分解 → 每子任务独立 bounded session → 汇总。
+#[tauri::command]
+async fn chat(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    message: String,
+    plan_mode: bool,
+    deep: bool,
+) -> Result<Value, String> {
+    // 就绪门控:模型未真正就绪(权重加载或 slots 未起)时直接提示,避免 503 "Loading model"。
+    if !state.model_ready.load(Ordering::Relaxed) {
+        return Ok(json!({"kind":"text","text":"模型还在加载中,请稍候几秒再发送。"}));
+    }
+    if deep {
+        return run_deep_task(&app, &state, &message).await;
+    }
+    // 对话只挂只读对话工具(时钟 + 联网搜索);文件/Shell 不在此 → 不会读到大文件撑爆上下文。
+    let (registry, executor) = build_chat_tools(&state).await;
+    let model = LlamaProvider::new(&state.model_endpoint, &state.model_label, 0.3);
     let mut session = AgentSession::new(model, registry, executor);
     // Stream the answer live (only `content` is streamed; reasoning is filtered by the
     // accumulator), so a long generation shows progress instead of a frozen "思考中…".
@@ -423,6 +422,57 @@ async fn record_chat_exchange(state: &State<'_, AppState>, message: &str, reply:
     }
     let _ = state.conversation.append_turn(&user_turn, &assistant_turn);
     compact_chat_if_needed(state).await;
+}
+
+/// Decompose → run each sub-task in its OWN bounded session → assemble. Emits `chat-step`
+/// progress events so the UI shows a live checklist. No single step holds the whole task, so
+/// the context can't overflow.
+async fn run_deep_task(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    message: &str,
+) -> Result<Value, String> {
+    let mut planner = LlamaProvider::new(&state.model_endpoint, &state.model_label, 0.2);
+    let steps = agent_runtime::decompose_task(&mut planner, message, 10)
+        .await
+        .map_err(|e| format!("分解失败:{e}"))?;
+    let titles: Vec<String> = steps.iter().map(|s| s.title.clone()).collect();
+    let _ = app.emit("chat-step", json!({"phase":"plan","titles":titles}));
+
+    let mut parts: Vec<String> = Vec::new();
+    for (index, step) in steps.iter().enumerate() {
+        let _ = app.emit("chat-step", json!({"phase":"run","index":index,"title":step.title}));
+        let (registry, executor) = build_chat_tools(state).await;
+        let model = LlamaProvider::new(&state.model_endpoint, &state.model_label, 0.3);
+        let mut session = AgentSession::new(model, registry, executor);
+        session.set_streaming(false);
+        let prior = parts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| format!("[已完成 {}] {}", i + 1, cap_text(p, 1_200)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let seeded = if prior.is_empty() {
+            step.instruction.clone()
+        } else {
+            format!("{}\n\n[已完成部分摘要,供你衔接,勿重复]\n{}", step.instruction, prior)
+        };
+        let text = match session.start(&seeded).await.map_err(|e| e.to_string())? {
+            AgentOutcome::Responded { response, .. } => response,
+            AgentOutcome::Failed { reason, .. } => format!("(本步失败:{reason})"),
+            _ => "(本步未产出)".to_owned(),
+        };
+        parts.push(cap_text(&text, CHAT_MEMORY_MAX_CHARS));
+        let _ = app.emit("chat-step", json!({"phase":"done","index":index}));
+    }
+
+    let _ = app.emit("chat-step", json!({"phase":"assemble"}));
+    let report = agent_runtime::assemble_report(&mut planner, message, &parts)
+        .await
+        .map_err(|e| e.to_string())?;
+    let report = cap_text(&report, CHAT_DISPLAY_MAX_CHARS);
+    record_chat_exchange(state, message, &report).await;
+    Ok(json!({"kind":"text","text":report}))
 }
 
 /// Approve the pending 对话 plan and resume execution.

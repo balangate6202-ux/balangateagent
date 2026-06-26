@@ -16,6 +16,7 @@
 
 // --- Core base (always compiled) ---
 pub mod agent;
+pub mod catalog;
 pub mod checkpoint;
 pub mod component;
 pub mod composite;
@@ -63,6 +64,7 @@ pub mod collaboration;
 pub mod delegation;
 
 // --- Core base re-exports ---
+pub use catalog::{CapabilityCatalog, effective_tools};
 pub use agent::{
     AgentOutcome, AgentSession, CompletionEvidence, DispatchRecord, register_plan_control_tools,
 };

@@ -66,6 +66,8 @@ struct AppState {
     /// Connected MCP servers (e.g. baostock), populated in `setup`. Their tools are added to
     /// 对话/工作流 and routed to a shared transport. Empty until/unless connection succeeds.
     mcp: Mutex<Vec<McpConn>>,
+    /// 对话 session kept alive only while a proposed plan awaits approval.
+    chat_session: Mutex<Option<HostSession>>,
 }
 
 /// One connected MCP server: its routing id, a shared transport (Arc so per-request sessions
@@ -92,7 +94,12 @@ fn model_status(state: State<'_, AppState>) -> Value {
 struct ClockExecutor;
 
 impl ToolExecutor for ClockExecutor {
-    async fn execute(&self, _tool: &str, _action: &str, _parameters: &Value) -> Result<Value, String> {
+    async fn execute(
+        &self,
+        _tool: &str,
+        _action: &str,
+        _parameters: &Value,
+    ) -> Result<Value, String> {
         let now = chrono::Local::now();
         Ok(json!({
             "iso": now.to_rfc3339(),
@@ -130,6 +137,7 @@ fn build_chat_registry() -> ToolRegistry {
             uses_workspace: false,
             parameters_schema: json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}),
         });
+    agent_runtime::register_plan_control_tools(&mut registry);
     registry
 }
 
@@ -141,18 +149,24 @@ fn searxng_endpoint() -> String {
 /// 自适应引擎集:国际(bing/ddg/brave,SearXNG 端按引擎走代理)+ CN(baidu/sogou/quark/360search,
 /// 直连)。任一路被限流,另一路仍出结果。`SEARXNG_ENGINES` 可覆盖,后续接入设置页。
 fn searxng_engines() -> Option<String> {
-    Some(std::env::var("SEARXNG_ENGINES").unwrap_or_else(|_| {
-        "bing,duckduckgo,brave,baidu,sogou,quark,360search".to_owned()
-    }))
+    Some(
+        std::env::var("SEARXNG_ENGINES")
+            .unwrap_or_else(|_| "bing,duckduckgo,brave,baidu,sogou,quark,360search".to_owned()),
+    )
 }
 
 /// 对话视图:**只读工具 agent**(自动用 取日期 / 读文件 / [后续]联网搜索 等只读工具作答)。
 /// 全是 L1,循环自动跑完不打断;写入/Shell 等危险操作不在此暴露,走「工作流」+ 审批。
+/// `plan_mode` 为 true 时,agent 会先提计划(PlanProposed)等待前端调用 approve_plan/reject_plan。
 #[tauri::command]
-async fn chat(state: State<'_, AppState>, message: String) -> Result<String, String> {
+async fn chat(
+    state: State<'_, AppState>,
+    message: String,
+    plan_mode: bool,
+) -> Result<Value, String> {
     // 就绪门控:模型未真正就绪(权重加载或 slots 未起)时直接提示,避免 503 "Loading model"。
     if !state.model_ready.load(Ordering::Relaxed) {
-        return Ok("模型还在加载中,请稍候几秒再发送。".into());
+        return Ok(json!({"kind":"text","text":"模型还在加载中,请稍候几秒再发送。"}));
     }
     let model = LlamaProvider::new(&state.model_endpoint, &state.model_label, 0.3);
     let web_search = WebSearch::new(vec![Box::new(SearxngProvider::new(
@@ -178,33 +192,79 @@ async fn chat(state: State<'_, AppState>, message: String) -> Result<String, Str
     }
     let mut session = AgentSession::new(model, registry, executor);
     session.set_streaming(false);
+    session.set_planning_mode(plan_mode);
     // Seed prior turns so follow-ups have context; history is plain text (no tool messages).
     let history = state.chat_history.lock().await.clone();
     let outcome = session
         .start_with_history(history, &message)
         .await
         .map_err(|e| e.to_string())?;
-    let reply = match outcome {
-        AgentOutcome::Responded { response, .. } => response,
-        // 只读工具不会触发审批;万一出现,引导用户去工作流执行有副作用的操作。
-        AgentOutcome::AwaitingApproval { .. } => {
-            "这个请求需要有副作用的操作,请在「工作流」视图中执行(那里有逐节点审批)。".to_owned()
+    finish_chat_turn(&state, session, &message, outcome).await
+}
+
+/// Translate an outcome into the frontend reply and persist memory. On `PlanProposed`,
+/// keep the session alive for approval; otherwise record the exchange + compact.
+async fn finish_chat_turn(
+    state: &State<'_, AppState>,
+    session: HostSession,
+    message: &str,
+    outcome: AgentOutcome,
+) -> Result<Value, String> {
+    match outcome {
+        AgentOutcome::PlanProposed { plan, todos, .. } => {
+            *state.chat_session.lock().await = Some(session);
+            Ok(json!({"kind":"plan","plan":plan,"todos":todos}))
         }
-        AgentOutcome::PlanProposed { plan, .. } => plan,
-        AgentOutcome::Failed { reason, .. } => return Err(reason),
-    };
-    // Record the exchange: in-memory + persisted to disk (survives restarts).
-    let user_turn = ChatMessage::new("user", &message);
-    let assistant_turn = ChatMessage::new("assistant", &reply);
+        AgentOutcome::Responded { response, .. } => {
+            record_chat_exchange(state, message, &response).await;
+            Ok(json!({"kind":"text","text":response}))
+        }
+        AgentOutcome::AwaitingApproval { .. } => Ok(
+            json!({"kind":"text","text":"这个请求需要有副作用的操作,请在「工作流」视图中执行。"}),
+        ),
+        AgentOutcome::Failed { reason, .. } => Err(reason),
+    }
+}
+
+async fn record_chat_exchange(state: &State<'_, AppState>, message: &str, reply: &str) {
+    let user_turn = ChatMessage::new("user", message);
+    let assistant_turn = ChatMessage::new("assistant", reply);
     {
         let mut history = state.chat_history.lock().await;
         history.push(user_turn.clone());
         history.push(assistant_turn.clone());
     }
     let _ = state.conversation.append_turn(&user_turn, &assistant_turn);
-    // Compact when the transcript grows long: summarize the oldest turns, keep recent verbatim.
-    compact_chat_if_needed(&state).await;
-    Ok(reply)
+    compact_chat_if_needed(state).await;
+}
+
+/// Approve the pending 对话 plan and resume execution.
+#[tauri::command]
+async fn approve_plan(state: State<'_, AppState>) -> Result<Value, String> {
+    let mut session = state
+        .chat_session
+        .lock()
+        .await
+        .take()
+        .ok_or("no plan awaiting approval")?;
+    let outcome = session.approve_plan().await.map_err(|e| e.to_string())?;
+    finish_chat_turn(&state, session, "(已批准计划)", outcome).await
+}
+
+/// Reject the pending 对话 plan; the agent will revise.
+#[tauri::command]
+async fn reject_plan(state: State<'_, AppState>, reason: String) -> Result<Value, String> {
+    let mut session = state
+        .chat_session
+        .lock()
+        .await
+        .take()
+        .ok_or("no plan awaiting approval")?;
+    let outcome = session
+        .reject_plan(&reason)
+        .await
+        .map_err(|e| e.to_string())?;
+    finish_chat_turn(&state, session, "(已拒绝计划)", outcome).await
 }
 
 /// Borrowed from Claude Code's compaction: when 对话 memory exceeds the trigger, summarize the
@@ -753,6 +813,7 @@ fn main() {
             chat_history: Mutex::new(conversation.load()),
             conversation,
             mcp: Mutex::new(Vec::new()),
+            chat_session: Mutex::new(None),
         })
         .setup(move |app| {
             // Poll /health in the background so the window shows immediately while the model
@@ -783,7 +844,9 @@ fn main() {
             cancel,
             list_components,
             list_providers,
-            model_status
+            model_status,
+            approve_plan,
+            reject_plan
         ])
         .run(tauri::generate_context!())
         .expect("failed to launch the desktop agent");

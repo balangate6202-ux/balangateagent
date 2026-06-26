@@ -1,0 +1,46 @@
+# Desktop Agent 专属 SearXNG 配置模板。
+# 复制到 %LOCALAPPDATA%\DesktopAgent\searxng\settings.yml 后,把 secret_key 换成随机值
+#   python -c "import secrets;print(secrets.token_hex(32))"
+# 然后用同目录 README 的命令起容器。
+#
+# 自适应路由(关键):
+#  - 国际引擎 bing/duckduckgo/brave 按引擎走宿主 Clash 代理(直连会被墙 / 落到 cn 版,markup 不匹配)。
+#  - CN 引擎 baidu/sogou/quark/360search 直连(住宅 IP),不经代理。
+#  - 任一路(代理出口 IP 被限流 / CAPTCHA,或某引擎挂)失效时,另一路仍出结果 → 搜索不整体失效。
+# JSON 输出开启、限流关闭,以便 agent 程序化调用。
+use_default_settings: true
+general:
+  debug: false
+  instance_name: "desktop-agent-search"
+server:
+  secret_key: "CHANGE_ME_RUN_token_hex_32"
+  limiter: false
+  image_proxy: false
+search:
+  formats:
+    - html
+    - json
+outgoing:
+  request_timeout: 10.0
+  max_request_timeout: 15.0
+engines:
+  - name: bing
+    proxies:
+      http: http://host.docker.internal:7897
+      https: http://host.docker.internal:7897
+  - name: duckduckgo
+    proxies:
+      http: http://host.docker.internal:7897
+      https: http://host.docker.internal:7897
+  - name: brave
+    proxies:
+      http: http://host.docker.internal:7897
+      https: http://host.docker.internal:7897
+  - name: baidu
+    disabled: false
+  - name: sogou
+    disabled: false
+  - name: quark
+    disabled: false
+  - name: 360search
+    disabled: false

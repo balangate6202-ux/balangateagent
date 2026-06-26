@@ -144,10 +144,12 @@ fn searxng_endpoint() -> String {
     std::env::var("SEARXNG_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".to_owned())
 }
 
-/// 固定到可靠引擎(Bing 主力,brave/ddg 补充);CN 网络 + 代理出口下 google/startpage 易触 CAPTCHA。
-/// `SEARXNG_ENGINES` 可覆盖,后续接入设置页。
+/// 自适应引擎集:国际(bing/ddg/brave,SearXNG 端按引擎走代理)+ CN(baidu/sogou/quark/360search,
+/// 直连)。任一路被限流,另一路仍出结果。`SEARXNG_ENGINES` 可覆盖,后续接入设置页。
 fn searxng_engines() -> Option<String> {
-    Some(std::env::var("SEARXNG_ENGINES").unwrap_or_else(|_| "bing,brave,duckduckgo".to_owned()))
+    Some(std::env::var("SEARXNG_ENGINES").unwrap_or_else(|_| {
+        "bing,duckduckgo,brave,baidu,sogou,quark,360search".to_owned()
+    }))
 }
 
 /// 对话视图:**只读工具 agent**(自动用 取日期 / 读文件 / [后续]联网搜索 等只读工具作答)。

@@ -80,6 +80,9 @@ TOOLS = [
 ]
 
 _KLINE_FIELDS = "date,code,open,high,low,close,volume,amount,pctChg"
+# 单次 K 线结果封顶,防止"无日期范围 → 返回全部历史(数千根)"把模型上下文撑爆(见 66k>65k 溢出)。
+# 约一年的交易日;超出则只保留最近的若干根并标注 truncated。
+_MAX_KLINE_ROWS = 250
 
 
 def _rows_from_rs(rs):
@@ -103,7 +106,19 @@ def _call_query_kline(args):
     if rs.error_code != "0":
         return _text_content(f"baostock 错误: {rs.error_msg}")
     rows = _rows_from_rs(rs)
-    return _text_content({"fields": _KLINE_FIELDS.split(","), "rows": rows, "count": len(rows)})
+    total = len(rows)
+    truncated = total > _MAX_KLINE_ROWS
+    if truncated:
+        rows = rows[-_MAX_KLINE_ROWS:]  # 保留最近的
+    return _text_content({
+        "fields": _KLINE_FIELDS.split(","),
+        "rows": rows,
+        "count": len(rows),
+        "total": total,
+        "truncated": truncated,
+        "note": ("仅返回最近 %d 根(共 %d 根);需更早数据请用 start_date/end_date 缩小范围"
+                 % (_MAX_KLINE_ROWS, total)) if truncated else "",
+    })
 
 
 def _call_query_basic(args):

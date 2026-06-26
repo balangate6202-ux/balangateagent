@@ -965,9 +965,12 @@ fn discover_local_model() -> Option<LocalModelConfig> {
         server_bin,
         model_gguf,
         port: LOCAL_MODEL_PORT,
-        // 128k context: the default (~65k) overflowed on large analysis inputs + multi-tool
-        // loops. Qwen3.x A3B (3B active, GQA) keeps the KV cache modest, so this is affordable.
-        ctx_size: Some(131_072),
+        // 32k context: fits comfortably in 24GB VRAM next to the ~20GB model so the KV cache
+        // never spills to CPU (128k filled VRAM → spill → ~0.4 tok/s). Big multi-section tasks
+        // go through 深度任务 decomposition (each step's context is small), not one huge prompt.
+        // NOTE: requires the cuda-13.3 (Blackwell/sm_120) llama.cpp build — the cuda-12.4 build
+        // runs an RTX 5090 at ~0.4 tok/s vs ~140 tok/s on 13.3.
+        ctx_size: Some(32_768),
         // A high layer count offloads all transformer layers to GPU on the prebuilt build
         // ("999" is accepted; "all" is not universally parsed).
         gpu_layers: Some("999".into()),

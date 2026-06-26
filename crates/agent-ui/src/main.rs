@@ -83,11 +83,12 @@ impl ToolExecutor for ClockExecutor {
     }
 }
 
-/// 对话用的**只读**工具集:取日期 + 读/列/搜工作区文件。不含写入/Shell(那些走「工作流」+ 审批),
-/// 因此全是 L1,agent 循环会自动执行、无需打断用户。
-fn build_chat_registry(root: &str) -> ToolRegistry {
+/// 对话用的**只读对话工具**:取日期 + 联网搜索。**不含文件/Shell**——它们指向 app 自身源码目录、
+/// 对一般对话无意义,且读到大文件会撑爆上下文(见 280k token 溢出);文件/Shell 归「工作流」+ 审批。
+/// 两者皆 L1,agent 循环自动执行、不打断用户。
+fn build_chat_registry() -> ToolRegistry {
     let read_only = Some(ConnectorCapability::read_only());
-    let mut registry = ToolRegistry::with_workspace(root);
+    let mut registry = ToolRegistry::new();
     registry
         .register(ToolSpec {
             function_name: "get_current_date".into(),
@@ -97,33 +98,6 @@ fn build_chat_registry(root: &str) -> ToolRegistry {
             capability: read_only,
             uses_workspace: false,
             parameters_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
-        })
-        .register(ToolSpec {
-            function_name: "list_files".into(),
-            tool: "fs".into(),
-            action: "list".into(),
-            description: "List every file in the workspace.".into(),
-            capability: read_only,
-            uses_workspace: false,
-            parameters_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
-        })
-        .register(ToolSpec {
-            function_name: "read_file".into(),
-            tool: "fs".into(),
-            action: "read".into(),
-            description: "Read a workspace file by relative path.".into(),
-            capability: read_only,
-            uses_workspace: true,
-            parameters_schema: json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}),
-        })
-        .register(ToolSpec {
-            function_name: "search_text".into(),
-            tool: "fs".into(),
-            action: "search".into(),
-            description: "Find files whose contents contain a substring.".into(),
-            capability: read_only,
-            uses_workspace: false,
-            parameters_schema: json!({"type":"object","properties":{"needle":{"type":"string"}},"required":["needle"],"additionalProperties":false}),
         })
         .register(ToolSpec {
             function_name: "web_search".into(),
@@ -160,17 +134,16 @@ async fn chat(state: State<'_, AppState>, message: String) -> Result<String, Str
     if !state.model_ready.load(Ordering::Relaxed) {
         return Ok("模型还在加载中,请稍候几秒再发送。".into());
     }
-    let root = state.config.workspace.root.clone();
     let model = LlamaProvider::new(&state.model_endpoint, &state.model_label, 0.3);
     let web_search = WebSearch::new(vec![Box::new(SearxngProvider::new(
         searxng_endpoint(),
         searxng_engines(),
     ))]);
+    // 对话只挂只读对话工具(时钟 + 联网搜索);文件/Shell 不在此 → 不会读到大文件撑爆上下文。
     let executor = CompositeExecutor::new()
-        .route("fs", WorkspaceExecutor::new(&root).map_err(|e| e.to_string())?)
         .route("clock", ClockExecutor)
         .route("web", SearchExecutor::new(web_search));
-    let mut session = AgentSession::new(model, build_chat_registry(&root), executor);
+    let mut session = AgentSession::new(model, build_chat_registry(), executor);
     session.set_streaming(false);
     match session.start(&message).await.map_err(|e| e.to_string())? {
         AgentOutcome::Responded { response, .. } => Ok(response),

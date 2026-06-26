@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 
 /// Assembly order is the declaration order of these variants (derived `Ord`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize)]
 pub enum FragmentCategory {
     Identity,
     TaskPlanning,
@@ -19,7 +19,7 @@ pub enum FragmentCategory {
 }
 
 /// One reusable, versioned piece of the system prompt.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct PromptFragment {
     pub id: String,
     pub category: FragmentCategory,

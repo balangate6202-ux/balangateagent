@@ -62,6 +62,9 @@ async fn active_skill_restricts_offered_tools() {
         )],
         tool_grants: vec!["read_file".into()],
         checksum: String::new(),
+        requested_tools: Vec::new(),
+        capability_axes: Vec::new(),
+        retrieval_doc: String::new(),
     });
 
     let model = ScriptedModel::new(vec![
@@ -88,6 +91,9 @@ async fn granted_tool_runs_under_an_active_skill() {
         fragments: vec![],
         tool_grants: vec!["read_file".into()],
         checksum: String::new(),
+        requested_tools: Vec::new(),
+        capability_axes: Vec::new(),
+        retrieval_doc: String::new(),
     });
     let model = ScriptedModel::new(vec![
         AssistantTurn::tool_call("c1", "read_file", r#"{}"#),
@@ -109,6 +115,9 @@ async fn an_invalid_skill_is_rejected_at_construction() {
         fragments: vec![],
         tool_grants: vec!["read_file".into()],
         checksum: String::new(),
+        requested_tools: Vec::new(),
+        capability_axes: Vec::new(),
+        retrieval_doc: String::new(),
     };
     skill.checksum = compute_checksum(&skill);
     // Tamper after signing: the grant set no longer matches the checksum.

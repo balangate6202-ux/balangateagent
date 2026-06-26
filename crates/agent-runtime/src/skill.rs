@@ -13,14 +13,29 @@ use crate::egress_guard::scan_text;
 use crate::prompt::{PromptAssembler, PromptFragment};
 
 /// A local skill definition.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct SkillManifest {
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub version: String,
+    #[serde(default)]
     pub fragments: Vec<PromptFragment>,
+    #[serde(default)]
     pub tool_grants: Vec<String>,
     /// Hex SHA-256 over the manifest's canonical content (see `compute_checksum`).
+    #[serde(default)]
     pub checksum: String,
+    /// requested subset, upper bound on intent, NOT a grant. 作者写的【逻辑/裸名】。
+    /// 实际可达由 catalog.resolve + effective_tools 交集决定(spec C.3/C.4)。只能收窄。
+    #[serde(default)]
+    pub requested_tools: Vec<String>,
+    /// 仅用于检索与 loaded_axes 累加;不参与 ceiling(spec C.3)。
+    #[serde(default)]
+    pub capability_axes: Vec<crate::intent::CapabilityAxis>,
+    /// 注册时被 embedding 的检索文本。
+    #[serde(default)]
+    pub retrieval_doc: String,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -144,6 +159,9 @@ mod tests {
             fragments,
             tool_grants: grants,
             checksum: String::new(),
+            requested_tools: Vec::new(),
+            capability_axes: Vec::new(),
+            retrieval_doc: String::new(),
         };
         m.checksum = compute_checksum(&m);
         m
@@ -223,5 +241,18 @@ mod tests {
             validate(&skill, &registry(), &PromptAssembler::defaults()),
             Err(SkillError::SecretInFragment("leak".into()))
         );
+    }
+
+    #[test]
+    fn parses_requested_tools_as_logical_names() {
+        let json = r#"{
+            "id": "post-market-review", "checksum": "deadbeef", "version": "1",
+            "requested_tools": ["pg_query", "baostock_kline"],
+            "capability_axes": ["Read"],
+            "retrieval_doc": "A股盘后复盘:行业板块/资金流向/技术面"
+        }"#;
+        let m: SkillManifest = serde_json::from_str(json).unwrap();
+        assert_eq!(m.requested_tools, vec!["pg_query", "baostock_kline"]);
+        assert_eq!(m.capability_axes, vec![crate::intent::CapabilityAxis::Read]);
     }
 }

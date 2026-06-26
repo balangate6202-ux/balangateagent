@@ -18,9 +18,10 @@ use std::time::Duration;
 use agent_core::{ApprovalCard, ConnectorCapability};
 use agent_runtime::search::{SearchExecutor, SearxngProvider, WebSearch};
 use agent_runtime::{
-    component_views, AgentOutcome, AgentSession, ChatMessage, ComponentRegistry, ComponentView,
-    CompositeExecutor, Config, LlamaProvider, LocalModelConfig, LocalModelServer, ShellExecutor,
-    TokenSink, ToolExecutor, ToolRegistry, ToolSpec, WorkspaceExecutor,
+    component_views, plan_compaction, AgentOutcome, AgentSession, ChatMessage, ComponentRegistry,
+    ComponentView, CompositeExecutor, Config, ConversationStore, LlamaProvider, LocalModelConfig,
+    LocalModelServer, Model, ShellExecutor, TokenSink, ToolExecutor, ToolRegistry, ToolSpec,
+    WorkspaceExecutor,
 };
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, State};
@@ -56,13 +57,12 @@ struct AppState {
     model_label: String,
     /// Set true once the local server answers `/health` (model loaded).
     model_ready: Arc<AtomicBool>,
-    /// Bounded multi-turn chat memory: plain user/assistant text turns from 对话, oldest
-    /// trimmed past `CHAT_HISTORY_MAX` so the seeded prompt can't grow without limit.
+    /// In-memory working copy of the 对话 transcript (user/assistant text turns). Loaded
+    /// from `conversation` on startup so memory survives restarts; compacted when long.
     chat_history: Mutex<Vec<ChatMessage>>,
+    /// On-disk JSONL persistence for the 对话 transcript (cross-session memory).
+    conversation: ConversationStore,
 }
-
-/// Keep at most this many trailing chat messages (user+assistant) as 对话 memory.
-const CHAT_HISTORY_MAX: usize = 12;
 
 /// The model's load/ready status, for the UI to show "loading / ready".
 #[tauri::command]
@@ -165,17 +165,58 @@ async fn chat(state: State<'_, AppState>, message: String) -> Result<String, Str
         }
         AgentOutcome::Failed { reason, .. } => return Err(reason),
     };
-    // Record the exchange and trim to the last CHAT_HISTORY_MAX messages.
+    // Record the exchange: in-memory + persisted to disk (survives restarts).
+    let user_turn = ChatMessage::new("user", &message);
+    let assistant_turn = ChatMessage::new("assistant", &reply);
     {
         let mut history = state.chat_history.lock().await;
-        history.push(ChatMessage::new("user", &message));
-        history.push(ChatMessage::new("assistant", &reply));
-        let len = history.len();
-        if len > CHAT_HISTORY_MAX {
-            history.drain(0..len - CHAT_HISTORY_MAX);
-        }
+        history.push(user_turn.clone());
+        history.push(assistant_turn.clone());
     }
+    let _ = state.conversation.append_turn(&user_turn, &assistant_turn);
+    // Compact when the transcript grows long: summarize the oldest turns, keep recent verbatim.
+    compact_chat_if_needed(&state).await;
     Ok(reply)
+}
+
+/// Borrowed from Claude Code's compaction: when 对话 memory exceeds the trigger, summarize the
+/// oldest turns into one note via the model and keep the most recent turns verbatim, then
+/// rewrite the on-disk transcript so the saved memory shrinks too.
+async fn compact_chat_if_needed(state: &State<'_, AppState>) {
+    let history = state.chat_history.lock().await.clone();
+    let Some((older, recent)) = plan_compaction(&history) else {
+        return;
+    };
+    let transcript = older
+        .iter()
+        .filter_map(|m| m.content.as_deref().map(|c| format!("{}: {}", m.role, c)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut model = LlamaProvider::new(&state.model_endpoint, &state.model_label, 0.2);
+    let prompt = vec![
+        ChatMessage::new(
+            "system",
+            "把下面的对话历史压缩成简洁摘要,保留关键事实、用户偏好和未完结的话题,用要点列出。",
+        ),
+        ChatMessage::new("user", &transcript),
+    ];
+    let summary = match model.complete(&prompt, &serde_json::json!([])).await {
+        Ok(turn) => turn.content.unwrap_or_default(),
+        Err(_) => return, // 压缩失败就保持原样,不影响对话
+    };
+    if summary.trim().is_empty() {
+        return;
+    }
+    let mut compacted = vec![ChatMessage::new(
+        "assistant",
+        format!("(早前对话摘要)\n{summary}"),
+    )];
+    compacted.extend(recent);
+    {
+        let mut guard = state.chat_history.lock().await;
+        *guard = compacted.clone();
+    }
+    let _ = state.conversation.rewrite(&compacted);
 }
 
 /// Read-only: the component palette (each component's id/kind/kernel-risk/description).
@@ -561,6 +602,15 @@ fn discover_local_model() -> Option<LocalModelConfig> {
     })
 }
 
+/// Where the 对话 transcript is persisted (cross-session memory). Under the app's own data
+/// dir; falls back to the current dir if `%LOCALAPPDATA%` is unavailable.
+fn conversation_path() -> PathBuf {
+    app_data_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("conversations")
+        .join("default.jsonl")
+}
+
 fn fallback_endpoint(config: &Config) -> String {
     config
         .model
@@ -614,6 +664,7 @@ fn main() {
 
     let ready_setup = model_ready.clone();
     let endpoint_setup = model_endpoint.clone();
+    let conversation = ConversationStore::new(conversation_path());
 
     tauri::Builder::default()
         .manage(AppState {
@@ -625,7 +676,9 @@ fn main() {
             model_endpoint,
             model_label,
             model_ready,
-            chat_history: Mutex::new(Vec::new()),
+            // Cross-session 对话 memory: load the persisted transcript so a restart resumes it.
+            chat_history: Mutex::new(conversation.load()),
+            conversation,
         })
         .setup(move |_app| {
             // Poll /health in the background so the window shows immediately while the model

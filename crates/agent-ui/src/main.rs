@@ -287,8 +287,10 @@ async fn chat(
         .route(
             "web",
             Bounded {
+                // Search snippets are short; a tight cap bounds the total when the model runs
+                // several searches in one analysis (K-line keeps the larger MCP cap below).
                 inner: SearchExecutor::new(web_search),
-                max_chars: 24_000,
+                max_chars: 8_000,
             },
         )
         // MCP 管理(列出 / 启用禁用);set_enabled 有副作用,经门控/计划模式审批。
@@ -327,6 +329,22 @@ async fn chat(
 
 /// Translate an outcome into the frontend reply and persist memory. On `PlanProposed`,
 /// keep the session alive for approval; otherwise record the exchange + compact.
+/// Truncate text to `max` chars with a marker. Reasoning models occasionally dump a huge
+/// `reasoning_content` as the answer; capping keeps it from flooding the UI and (more
+/// importantly) from bloating cross-session memory until the next turn overflows the context.
+fn cap_text(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let head: String = text.chars().take(max).collect();
+    format!("{head}\n…(内容过长已截断)")
+}
+
+/// Per-message caps: what the user sees vs what we persist as memory (tighter, since memory
+/// is re-seeded into every later prompt).
+const CHAT_DISPLAY_MAX_CHARS: usize = 16_000;
+const CHAT_MEMORY_MAX_CHARS: usize = 6_000;
+
 async fn finish_chat_turn(
     state: &State<'_, AppState>,
     session: HostSession,
@@ -339,6 +357,7 @@ async fn finish_chat_turn(
             Ok(json!({"kind":"plan","plan":plan,"todos":todos}))
         }
         AgentOutcome::Responded { response, .. } => {
+            let response = cap_text(&response, CHAT_DISPLAY_MAX_CHARS);
             record_chat_exchange(state, message, &response).await;
             Ok(json!({"kind":"text","text":response}))
         }
@@ -350,8 +369,10 @@ async fn finish_chat_turn(
 }
 
 async fn record_chat_exchange(state: &State<'_, AppState>, message: &str, reply: &str) {
-    let user_turn = ChatMessage::new("user", message);
-    let assistant_turn = ChatMessage::new("assistant", reply);
+    // Persist a tighter cap than what we display — memory is re-seeded into every later prompt,
+    // so one oversized turn must not be able to grow the context until it overflows.
+    let user_turn = ChatMessage::new("user", &cap_text(message, CHAT_MEMORY_MAX_CHARS));
+    let assistant_turn = ChatMessage::new("assistant", &cap_text(reply, CHAT_MEMORY_MAX_CHARS));
     {
         let mut history = state.chat_history.lock().await;
         history.push(user_turn.clone());
@@ -1104,6 +1125,21 @@ fn main() {
     let ready_setup = model_ready.clone();
     let endpoint_setup = model_endpoint.clone();
     let conversation = ConversationStore::new(conversation_path());
+    // Cap each persisted turn on load (an older oversized reasoning dump could otherwise
+    // overflow the context as soon as it's re-seeded), and rewrite the trimmed transcript.
+    let mut initial_history = conversation.load();
+    let mut trimmed = false;
+    for message in &mut initial_history {
+        if let Some(content) = &message.content {
+            if content.chars().count() > CHAT_MEMORY_MAX_CHARS {
+                message.content = Some(cap_text(content, CHAT_MEMORY_MAX_CHARS));
+                trimmed = true;
+            }
+        }
+    }
+    if trimmed {
+        let _ = conversation.rewrite(&initial_history);
+    }
 
     tauri::Builder::default()
         .manage(AppState {
@@ -1116,7 +1152,7 @@ fn main() {
             model_label,
             model_ready,
             // Cross-session 对话 memory: load the persisted transcript so a restart resumes it.
-            chat_history: Mutex::new(conversation.load()),
+            chat_history: Mutex::new(initial_history),
             conversation,
             mcp: Arc::new(Mutex::new(Vec::new())),
             chat_session: Mutex::new(None),

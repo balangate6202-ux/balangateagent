@@ -589,6 +589,9 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
                 return Ok(self.failed(format!("agent exceeded {MAX_TURNS} turns")));
             }
             self.turns += 1;
+            // Bound the running transcript so a long tool-calling loop can't overflow the model
+            // context (Claude Code's clear-old-tool-uses idea).
+            self.bound_transcript();
             let turn = if self.streaming {
                 self.model
                     .complete_streaming(&self.transcript, &self.tools, self.token_sink.clone())
@@ -734,6 +737,37 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
             .get(&call.function.name)
             .map(|spec| (spec.tool.clone(), spec.action.clone()))
             .unwrap_or_else(|| (call.function.name.clone(), String::new()))
+    }
+
+    /// Keep the running transcript under a token budget during a long tool-calling loop by
+    /// dropping the **oldest complete tool-call group** (an assistant message carrying
+    /// `tool_calls` plus the `tool` result messages that follow it). Removing whole groups
+    /// preserves assistant/tool pairing, which the chat API requires. The system prompt and
+    /// the original user turn are never removed.
+    fn bound_transcript(&mut self) {
+        const MAX_TRANSCRIPT_TOKENS: usize = 40_000;
+        loop {
+            if crate::conversation::estimate_tokens(&self.transcript) <= MAX_TRANSCRIPT_TOKENS {
+                return;
+            }
+            // First assistant turn that carries tool calls (skip system + initial user).
+            let Some(start) = self
+                .transcript
+                .iter()
+                .position(|m| !m.tool_calls.is_empty())
+            else {
+                return; // nothing trimmable (no tool groups)
+            };
+            let mut end = start + 1;
+            while end < self.transcript.len() && self.transcript[end].role == "tool" {
+                end += 1;
+            }
+            self.transcript.drain(start..end);
+            // Don't strip the conversation down past system + user + one exchange.
+            if self.transcript.len() <= 3 {
+                return;
+            }
+        }
     }
 
     fn responded(&self, response: String) -> AgentOutcome {

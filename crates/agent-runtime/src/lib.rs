@@ -68,6 +68,7 @@ pub mod delegation;
 // --- Core base re-exports ---
 pub use catalog::{CapabilityCatalog, effective_tools};
 pub use adapters::mcp_adapter::McpToolAdapter;
+pub use adapters::native_adapter::NativeToolAdapter;
 pub use tool_adapter::{DiscoveredTool, ToolAdapter, discover_all};
 pub use agent::{
     AgentOutcome, AgentSession, CompletionEvidence, DispatchRecord, register_plan_control_tools,

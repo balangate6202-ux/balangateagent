@@ -141,13 +141,17 @@ struct Connection {
 impl StdioMcpTransport {
     /// Spawn the MCP server `command args...` and complete the initialize handshake.
     pub async fn connect(command: &str, args: &[&str]) -> Result<Self> {
-        let mut child = Command::new(command)
+        let mut builder = Command::new(command);
+        builder
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()?;
+            .kill_on_drop(true);
+        // No console window for the spawned MCP server (e.g. python is a console subsystem exe).
+        #[cfg(windows)]
+        builder.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let mut child = builder.spawn()?;
         let stdin = child
             .stdin
             .take()

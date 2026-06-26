@@ -32,6 +32,7 @@ pub mod model_runtime;
 pub mod prompt;
 pub mod routing;
 pub mod skill;
+pub mod todo;
 pub mod workflow;
 
 // --- Code Pack ---
@@ -93,6 +94,7 @@ pub use prompt::{FragmentCategory, PromptAssembler, PromptFragment};
 pub use routing::{EgressCard, ModelRouter, ProviderConfig, RouteOutcome};
 pub use secret_store::{EnvSecretStore, MapSecretStore, SecretRef, SecretStore, SecretString};
 pub use skill::{SkillError, SkillManifest, activate as activate_skill, compute_checksum};
+pub use todo::{TodoItem, TodoList, TodoStatus, parse_todo_write_args};
 pub use workflow::{
     ControlEntry, ControlNode, Edge, WorkflowGraph, WorkflowNode, gate_node, node_risk,
 };

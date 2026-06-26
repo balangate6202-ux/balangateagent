@@ -18,13 +18,14 @@ use std::time::Duration;
 use agent_core::{ApprovalCard, ConnectorCapability};
 use agent_runtime::search::{SearchExecutor, SearxngProvider, WebSearch};
 use agent_runtime::{
-    component_views, plan_compaction, AgentOutcome, AgentSession, ChatMessage, ComponentRegistry,
-    ComponentView, CompositeExecutor, Config, ConversationStore, LlamaProvider, LocalModelConfig,
-    LocalModelServer, Model, ShellExecutor, TokenSink, ToolExecutor, ToolRegistry, ToolSpec,
-    WorkspaceExecutor,
+    component_views, plan_compaction, register_mcp_tools, AgentOutcome, AgentSession, ChatMessage,
+    ComponentRegistry, ComponentView, CompositeExecutor, Config, ConversationStore, LlamaProvider,
+    LocalModelConfig, LocalModelServer, McpCapabilityCatalog, McpExecutor, McpToolSpec,
+    McpTransport, Model, ShellExecutor, StdioMcpTransport, TokenSink, ToolExecutor, ToolRegistry,
+    ToolSpec, WorkspaceExecutor,
 };
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::Mutex;
 
 type HostSession = AgentSession<LlamaProvider, CompositeExecutor>;
@@ -62,6 +63,19 @@ struct AppState {
     chat_history: Mutex<Vec<ChatMessage>>,
     /// On-disk JSONL persistence for the 对话 transcript (cross-session memory).
     conversation: ConversationStore,
+    /// Connected MCP servers (e.g. baostock), populated in `setup`. Their tools are added to
+    /// 对话/工作流 and routed to a shared transport. Empty until/unless connection succeeds.
+    mcp: Mutex<Vec<McpConn>>,
+}
+
+/// One connected MCP server: its routing id, a shared transport (Arc so per-request sessions
+/// reuse the one long-lived process), discovered tools, and the **local** capability catalog
+/// (the server never declares its own risk — kernel red line).
+struct McpConn {
+    server_id: String,
+    transport: Arc<StdioMcpTransport>,
+    tools: Vec<McpToolSpec>,
+    catalog: McpCapabilityCatalog,
 }
 
 /// The model's load/ready status, for the UI to show "loading / ready".
@@ -146,10 +160,23 @@ async fn chat(state: State<'_, AppState>, message: String) -> Result<String, Str
         searxng_engines(),
     ))]);
     // 对话只挂只读对话工具(时钟 + 联网搜索);文件/Shell 不在此 → 不会读到大文件撑爆上下文。
-    let executor = CompositeExecutor::new()
+    let mut registry = build_chat_registry();
+    let mut executor = CompositeExecutor::new()
         .route("clock", ClockExecutor)
         .route("web", SearchExecutor::new(web_search));
-    let mut session = AgentSession::new(model, build_chat_registry(), executor);
+    // Add any connected MCP servers (e.g. baostock 股票数据) as gated tools. Capability comes
+    // from the local catalog (kernel red line), and a shared Arc transport is reused per call.
+    {
+        let mcp = state.mcp.lock().await;
+        for conn in mcp.iter() {
+            register_mcp_tools(&mut registry, &conn.server_id, &conn.tools, &conn.catalog);
+            executor = executor.route(
+                conn.server_id.clone(),
+                McpExecutor::new(conn.server_id.clone(), conn.transport.clone()),
+            );
+        }
+    }
+    let mut session = AgentSession::new(model, registry, executor);
     session.set_streaming(false);
     // Seed prior turns so follow-ups have context; history is plain text (no tool messages).
     let history = state.chat_history.lock().await.clone();
@@ -602,6 +629,48 @@ fn discover_local_model() -> Option<LocalModelConfig> {
     })
 }
 
+/// Locate the bundled baostock MCP server script (next to the exe when packaged, or under
+/// the crate dir in dev where the app is launched with that working directory).
+fn baostock_script_path() -> Option<PathBuf> {
+    let mut candidates = vec![PathBuf::from("mcp").join("baostock_mcp.py")];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("mcp").join("baostock_mcp.py"));
+        }
+    }
+    candidates.into_iter().find(|p| p.exists())
+}
+
+/// Connect the agent's MCP servers (currently: baostock 股票数据). Each becomes a set of gated
+/// tools whose capability is set **locally** (read-only data fetch → L1), never by the server.
+/// Failures are non-fatal — the agent just runs without that server's tools.
+async fn connect_mcp_servers() -> Vec<McpConn> {
+    let mut conns = Vec::new();
+    if let Some(script) = baostock_script_path() {
+        let script = script.to_string_lossy().into_owned();
+        match StdioMcpTransport::connect("python", &[&script]).await {
+            Ok(transport) => {
+                let transport = Arc::new(transport);
+                let tools = transport.list_tools().await.unwrap_or_default();
+                if !tools.is_empty() {
+                    // baostock 工具都是只读数据查询(不改外部状态)→ L1,自动执行;参数仍过 egress。
+                    let read_only = ConnectorCapability::read_only();
+                    let catalog: McpCapabilityCatalog =
+                        tools.iter().map(|t| (t.name.clone(), read_only)).collect();
+                    conns.push(McpConn {
+                        server_id: "mcp:baostock".into(),
+                        transport,
+                        tools,
+                        catalog,
+                    });
+                }
+            }
+            Err(error) => eprintln!("baostock MCP connect failed: {error}"),
+        }
+    }
+    conns
+}
+
 /// Where the 对话 transcript is persisted (cross-session memory). Under the app's own data
 /// dir; falls back to the current dir if `%LOCALAPPDATA%` is unavailable.
 fn conversation_path() -> PathBuf {
@@ -679,8 +748,9 @@ fn main() {
             // Cross-session 对话 memory: load the persisted transcript so a restart resumes it.
             chat_history: Mutex::new(conversation.load()),
             conversation,
+            mcp: Mutex::new(Vec::new()),
         })
-        .setup(move |_app| {
+        .setup(move |app| {
             // Poll /health in the background so the window shows immediately while the model
             // loads. With no local server, treat the (external) endpoint as already ready.
             tauri::async_runtime::spawn(async move {
@@ -690,6 +760,14 @@ fn main() {
                     true
                 };
                 ready_setup.store(ready, Ordering::Relaxed);
+            });
+            // Connect MCP servers (baostock 等) in the background; store into state when ready.
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let conns = connect_mcp_servers().await;
+                if !conns.is_empty() {
+                    *handle.state::<AppState>().mcp.lock().await = conns;
+                }
             });
             Ok(())
         })

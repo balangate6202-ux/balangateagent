@@ -39,6 +39,17 @@ pub trait McpTransport: Send + Sync {
     fn call_tool<'a>(&'a self, name: &'a str, args: &'a Value) -> BoxFuture<'a, Value>;
 }
 
+/// Share one transport across callers (e.g. a long-lived stdio server reused by every
+/// per-request session) by holding it in an `Arc`.
+impl<T: McpTransport + ?Sized> McpTransport for std::sync::Arc<T> {
+    fn list_tools(&self) -> BoxFuture<'_, Vec<McpToolSpec>> {
+        (**self).list_tools()
+    }
+    fn call_tool<'a>(&'a self, name: &'a str, args: &'a Value) -> BoxFuture<'a, Value> {
+        (**self).call_tool(name, args)
+    }
+}
+
 /// Local capability configuration for one server's tools. A tool absent from the map
 /// is treated as unknown capability, which the policy gate escalates to approval.
 pub type McpCapabilityCatalog = HashMap<String, ConnectorCapability>;

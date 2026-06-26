@@ -9,6 +9,11 @@ const STRINGS = {
     cancelled: "已取消", coming: "即将推出",
     plan_mode: "计划模式", plan_title: "建议的计划", approve_plan: "批准执行", reject_plan: "拒绝", reject_reason: "说说哪里要改…",
     mcp_servers: "MCP 服务器", mcp_tools: "个工具", mcp_empty: "暂无已配置的 MCP 服务器", mcp_connecting: "连接中…", mcp_disabled: "已禁用",
+    set_model: "本地模型", set_status: "状态", set_pg_title: "PG 量化库连接", set_pg_ok: "已检测到 PG_PASSWORD",
+    set_pg_missing: "未检测到 PG_PASSWORD(查询会失败)", set_copy: "复制", set_copied: "已复制", set_recheck: "重新检测",
+    set_pg_note: "出于安全,密码不在此输入——agent 绝不经手你的数据库密码。请在系统环境变量里设置,agent 只读取。",
+    set_pg_step1: "① 在 cmd/PowerShell 运行:", set_pg_step2: "② 完全关闭并重新打开本程序(setx 只对新进程生效)",
+    set_pg_step3: "③ 回到「🔌 MCP」页确认 mcp:pg 已连,或在对话里问\"用 pg_tables 列表\"",
   },
   en: {
     chat: "Chat", workflow: "Workflow", collab: "Collab", skills: "Skills", mcp: "MCP", settings: "Settings",
@@ -19,6 +24,11 @@ const STRINGS = {
     cancelled: "Cancelled", coming: "Coming soon",
     plan_mode: "Plan mode", plan_title: "Proposed plan", approve_plan: "Approve", reject_plan: "Reject", reject_reason: "What should change…",
     mcp_servers: "MCP servers", mcp_tools: "tools", mcp_empty: "No configured MCP servers", mcp_connecting: "Connecting…", mcp_disabled: "Disabled",
+    set_model: "Local model", set_status: "Status", set_pg_title: "PG quant DB connection", set_pg_ok: "PG_PASSWORD detected",
+    set_pg_missing: "PG_PASSWORD not set (queries will fail)", set_copy: "Copy", set_copied: "Copied", set_recheck: "Re-check",
+    set_pg_note: "For safety the password is not entered here — the agent never handles your DB password. Set it as an OS environment variable; the agent only reads it.",
+    set_pg_step1: "① Run in cmd/PowerShell:", set_pg_step2: "② Fully close and reopen this app (setx only affects new processes)",
+    set_pg_step3: "③ Check 🔌 MCP for mcp:pg connected, or ask 'list tables with pg_tables' in chat",
   },
 };
 

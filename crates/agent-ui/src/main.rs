@@ -81,6 +81,15 @@ struct McpConn {
     catalog: McpCapabilityCatalog,
 }
 
+/// Environment-dependent status for the settings page. We only report whether the secret is
+/// *present* in the process env (never its value); the user sets it in the OS, the agent reads.
+#[tauri::command]
+fn env_status() -> Value {
+    json!({
+        "pg_password_set": std::env::var("PG_PASSWORD").map(|v| !v.is_empty()).unwrap_or(false),
+    })
+}
+
 /// The model's load/ready status, for the UI to show "loading / ready".
 #[tauri::command]
 fn model_status(state: State<'_, AppState>) -> Value {
@@ -1216,6 +1225,7 @@ fn main() {
             list_providers,
             list_mcp,
             model_status,
+            env_status,
             approve_plan,
             reject_plan
         ])

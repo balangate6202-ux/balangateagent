@@ -4,6 +4,7 @@ import { html, useState, useEffect, useRef } from "../vendor/preact-htm.standalo
 import { t } from "./i18n.js";
 
 const { invoke } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
 
 let seq = 0;
 const uid = () => `m${seq++}`;
@@ -15,6 +16,32 @@ export function ChatView() {
   const [text, setText] = useState("");
   const [planMode, setPlanMode] = useState(false);
   const logRef = useRef(null);
+  const streamRef = useRef(null); // id of the assistant bubble being streamed into, or null
+
+  // Live answer streaming: append each `chat-token` to the current assistant bubble (created
+  // lazily on the first token). Only the answer streams — reasoning is filtered server-side.
+  useEffect(() => {
+    let unlisten;
+    listen("chat-token", (event) => {
+      const piece = (event.payload && event.payload.text) || "";
+      if (!piece) return;
+      setLog((l) => {
+        if (streamRef.current == null) {
+          const id = uid();
+          streamRef.current = id;
+          return [...l, { id, role: "assistant", body: piece }];
+        }
+        return l.map((m) =>
+          m.id === streamRef.current ? { ...m, body: (m.body || "") + piece } : m,
+        );
+      });
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
 
   // Poll model load/ready state for the header indicator.
   useEffect(() => {
@@ -34,12 +61,27 @@ export function ChatView() {
     if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
   }, [log, busy]);
 
-  function appendReply(reply) {
+  // Reconcile the final result with whatever streamed: a plan replaces the (empty) stream
+  // bubble with a card; text finalizes the streamed bubble (or appends one if nothing streamed).
+  function finalizeReply(reply) {
     if (reply && reply.kind === "plan") {
-      setLog((l) => [...l, { id: uid(), role: "plan", plan: reply.plan, todos: reply.todos || [] }]);
-    } else {
-      setLog((l) => [...l, { id: uid(), role: "assistant", body: (reply && reply.text) || "(空回复)" }]);
+      setLog((l) => {
+        const cleaned = l.filter((m) => !(m.id === streamRef.current && !m.body));
+        return [...cleaned, { id: uid(), role: "plan", plan: reply.plan, todos: reply.todos || [] }];
+      });
+      streamRef.current = null;
+      return;
     }
+    const finalText = (reply && reply.text) || "";
+    setLog((l) => {
+      if (streamRef.current != null) {
+        return l.map((m) =>
+          m.id === streamRef.current ? { ...m, body: finalText || m.body || "(空回复)" } : m,
+        );
+      }
+      return [...l, { id: uid(), role: "assistant", body: finalText || "(空回复)" }];
+    });
+    streamRef.current = null;
   }
 
   async function send() {
@@ -48,9 +90,11 @@ export function ChatView() {
     setLog((l) => [...l, { id: uid(), role: "user", body: message }]);
     setText("");
     setBusy(true);
+    streamRef.current = null;
     try {
-      appendReply(await invoke("chat", { message, planMode }));
+      finalizeReply(await invoke("chat", { message, planMode }));
     } catch (error) {
+      streamRef.current = null;
       setLog((l) => [...l, { id: uid(), role: "error", body: String(error) }]);
     } finally {
       setBusy(false);
@@ -59,8 +103,11 @@ export function ChatView() {
 
   async function decide(approved, reason) {
     setBusy(true);
+    streamRef.current = null;
     try {
-      appendReply(approved ? await invoke("approve_plan") : await invoke("reject_plan", { reason: reason || "" }));
+      finalizeReply(
+        approved ? await invoke("approve_plan") : await invoke("reject_plan", { reason: reason || "" }),
+      );
     } catch (error) {
       setLog((l) => [...l, { id: uid(), role: "error", body: String(error) }]);
     } finally {

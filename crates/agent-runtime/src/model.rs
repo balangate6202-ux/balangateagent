@@ -219,10 +219,9 @@ impl StreamAccumulator {
     }
 
     fn into_turn(self) -> Result<AssistantTurn> {
+        // A thinking-only stream (reasoning but no content/tool calls) is not an error — the
+        // agent loop nudges the model to finalize (matches the non-streaming path).
         let content = (!self.content.is_empty()).then_some(self.content);
-        if content.is_none() && self.tool_calls.is_empty() {
-            return Err(anyhow!("model stream had neither content nor tool calls"));
-        }
         Ok(AssistantTurn {
             content,
             tool_calls: self.tool_calls,

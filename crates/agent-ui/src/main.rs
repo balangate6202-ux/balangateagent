@@ -267,6 +267,7 @@ fn searxng_engines() -> Option<String> {
 /// `plan_mode` 为 true 时,agent 会先提计划(PlanProposed)等待前端调用 approve_plan/reject_plan。
 #[tauri::command]
 async fn chat(
+    app: AppHandle,
     state: State<'_, AppState>,
     message: String,
     plan_mode: bool,
@@ -316,14 +317,16 @@ async fn chat(
         }
     }
     let mut session = AgentSession::new(model, registry, executor);
-    session.set_streaming(false);
+    // Stream the answer live (only `content` is streamed; reasoning is filtered by the
+    // accumulator), so a long generation shows progress instead of a frozen "思考中…".
+    session.set_streaming(true);
     session.set_planning_mode(plan_mode);
     // Seed prior turns so follow-ups have context; history is plain text (no tool messages).
     let history = state.chat_history.lock().await.clone();
-    let outcome = session
-        .start_with_history(history, &message)
-        .await
-        .map_err(|e| e.to_string())?;
+    let forwarder = begin_chat_stream(&app, &mut session);
+    let outcome = session.start_with_history(history, &message).await;
+    end_stream(&mut session, forwarder).await;
+    let outcome = outcome.map_err(|e| e.to_string())?;
     finish_chat_turn(&state, session, &message, outcome).await
 }
 
@@ -585,6 +588,20 @@ fn begin_stream(app: &AppHandle, session: &mut HostSession) -> tokio::task::Join
 async fn end_stream(session: &mut HostSession, forwarder: tokio::task::JoinHandle<()>) {
     session.set_token_sink(TokenSink::none());
     let _ = forwarder.await;
+}
+
+/// Like `begin_stream`, but forwards 对话 answer fragments as a dedicated `chat-token` event
+/// (only `content` is streamed — the accumulator never emits reasoning), so the chat view can
+/// render the answer live without the workflow event stream.
+fn begin_chat_stream(app: &AppHandle, session: &mut HostSession) -> tokio::task::JoinHandle<()> {
+    let (sink, mut tokens) = TokenSink::channel();
+    session.set_token_sink(sink);
+    let app_tokens = app.clone();
+    tokio::spawn(async move {
+        while let Some(text) = tokens.recv().await {
+            let _ = app_tokens.emit("chat-token", json!({ "text": text }));
+        }
+    })
 }
 
 #[tauri::command]

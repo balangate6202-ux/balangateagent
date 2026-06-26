@@ -71,8 +71,8 @@ pub use component::{
 pub use composite::{CompositeExecutor, DynToolExecutor};
 pub use config::{Config, ConfigError, PermissionMode, capability_from_str};
 pub use conversation::{
-    COMPACT_KEEP_TOKENS, COMPACT_TRIGGER_TOKENS, ConversationStore, estimate_tokens,
-    plan_compaction,
+    COMPACT_KEEP_TOKENS, COMPACT_TRIGGER_TOKENS, ConversationStore, bound_tool_result,
+    estimate_tokens, plan_compaction,
 };
 pub use dispatch::{Dispatch, ToolExecutor, ToolRegistry, ToolSpec, dispatch_tool_call};
 pub use egress_guard::{EgressDecision, SecretFinding, screen as screen_egress};

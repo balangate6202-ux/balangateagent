@@ -102,12 +102,43 @@ pub fn plan_compaction(history: &[ChatMessage]) -> Option<(Vec<ChatMessage>, Vec
     ))
 }
 
+/// Cap a tool result so a single oversized payload can't overflow the context window
+/// (Claude Code microcompact idea). If the serialized value exceeds `max_chars`, replace
+/// it with a truncated-text marker keeping the head of the content.
+pub fn bound_tool_result(value: &serde_json::Value, max_chars: usize) -> serde_json::Value {
+    let text = value.to_string();
+    if text.chars().count() <= max_chars {
+        return value.clone();
+    }
+    let head: String = text.chars().take(max_chars).collect();
+    serde_json::json!({
+        "truncated": true,
+        "note": "工具结果过大,已截断;请缩小查询范围(如日期区间/数量上限)再试",
+        "head": head,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn msg(role: &str, content: &str) -> ChatMessage {
         ChatMessage::new(role, content)
+    }
+
+    #[test]
+    fn bounds_oversized_tool_result() {
+        let big = serde_json::json!({"rows": "x".repeat(100_000)});
+        let bounded = bound_tool_result(&big, 4_000);
+        let text = serde_json::to_string(&bounded).unwrap();
+        assert!(text.len() <= 4_400, "len was {}", text.len());
+        assert!(text.contains("truncated"));
+    }
+
+    #[test]
+    fn small_tool_result_passes_through() {
+        let small = serde_json::json!({"ok": true});
+        assert_eq!(bound_tool_result(&small, 4_000), small);
     }
 
     #[test]

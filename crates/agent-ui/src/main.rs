@@ -110,6 +110,26 @@ impl ToolExecutor for ClockExecutor {
     }
 }
 
+/// 包装任意执行器,对超大工具结果做截断(microcompact,借鉴 Claude Code),
+/// 防止单个工具结果(如全历史 K 线、大文件)把模型上下文撑爆。
+struct Bounded<E> {
+    inner: E,
+    max_chars: usize,
+}
+
+impl<E: ToolExecutor + Send + Sync> ToolExecutor for Bounded<E> {
+    fn execute(
+        &self,
+        tool: &str,
+        action: &str,
+        parameters: &Value,
+    ) -> impl std::future::Future<Output = Result<Value, String>> + Send {
+        let fut = self.inner.execute(tool, action, parameters);
+        let max = self.max_chars;
+        async move { fut.await.map(|value| agent_runtime::bound_tool_result(&value, max)) }
+    }
+}
+
 /// 对话用的**只读对话工具**:取日期 + 联网搜索。**不含文件/Shell**——它们指向 app 自身源码目录、
 /// 对一般对话无意义,且读到大文件会撑爆上下文(见 280k token 溢出);文件/Shell 归「工作流」+ 审批。
 /// 两者皆 L1,agent 循环自动执行、不打断用户。
@@ -177,7 +197,13 @@ async fn chat(
     let mut registry = build_chat_registry();
     let mut executor = CompositeExecutor::new()
         .route("clock", ClockExecutor)
-        .route("web", SearchExecutor::new(web_search));
+        .route(
+            "web",
+            Bounded {
+                inner: SearchExecutor::new(web_search),
+                max_chars: 24_000,
+            },
+        );
     // Add any connected MCP servers (e.g. baostock 股票数据) as gated tools. Capability comes
     // from the local catalog (kernel red line), and a shared Arc transport is reused per call.
     {
@@ -186,7 +212,10 @@ async fn chat(
             register_mcp_tools(&mut registry, &conn.server_id, &conn.tools, &conn.catalog);
             executor = executor.route(
                 conn.server_id.clone(),
-                McpExecutor::new(conn.server_id.clone(), conn.transport.clone()),
+                Bounded {
+                    inner: McpExecutor::new(conn.server_id.clone(), conn.transport.clone()),
+                    max_chars: 24_000,
+                },
             );
         }
     }

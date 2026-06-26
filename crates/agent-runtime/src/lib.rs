@@ -23,6 +23,7 @@ pub mod config;
 pub mod conversation;
 pub mod decompose;
 pub mod dispatch;
+pub mod intent;
 pub mod egress_guard;
 pub mod injection_guard;
 pub mod ipc;
@@ -76,6 +77,7 @@ pub use conversation::{
     estimate_tokens, plan_compaction,
 };
 pub use decompose::{SubTask, assemble_report, decompose_task, structural_split};
+pub use intent::{CapabilityAxis, IntentSignal};
 pub use dispatch::{Dispatch, ToolExecutor, ToolRegistry, ToolSpec, dispatch_tool_call};
 pub use egress_guard::{EgressDecision, SecretFinding, screen as screen_egress};
 pub use injection_guard::{InjectionFinding, frame_untrusted, scan_injection};

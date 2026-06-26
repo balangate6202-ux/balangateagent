@@ -56,8 +56,9 @@ impl CapabilityCatalog {
 /// 旁路 ceiling=L1(只放低危),Skill 背书 ceiling=L3(可含高危)。常量,与 axes 无关(spec C.4)。
 fn ceiling(via_skill: bool) -> RiskLevel { if via_skill { RiskLevel::L3 } else { RiskLevel::L1 } }
 
-/// 実際授権 = 六項交集(spec C.4)。delegation=None → ALL(不是空集!)。
-/// `is_live`:可用性,call 前剔 stale。`requested` 为逻辑名或全名列表,仅经 Skill 时传入。
+/// 实际授权 = 六项交集(spec C.4)。delegation=None → ALL(不是空集!)。
+/// `is_live`:可用性,call 前剔 stale。`requested`(已 resolve 的全名)仅经 Skill 时传入。
+/// resolve 在 call site 完成(spec C.4);dropped(未解析)名由 caller 进 trace(spec D.4)。此处不调 resolve。
 pub fn effective_tools(
     catalog: &CapabilityCatalog,
     candidates: &[String],
@@ -67,25 +68,13 @@ pub fn effective_tools(
     is_live: &dyn Fn(&str) -> bool,
 ) -> Vec<String> {
     let cap = ceiling(via_skill);
-    // Pre-resolve requested logical names to full names (aliases → namespaced full name).
-    let resolved_requested: Option<Vec<String>> = requested.map(|r| {
-        let (resolved, _) = catalog.resolve(r);
-        // Also include any items in r that are already full names (in catalog).
-        let mut all: Vec<String> = resolved;
-        for name in r {
-            if catalog.is_allowed(name) && !all.contains(name) {
-                all.push(name.clone());
-            }
-        }
-        all
-    });
     candidates
         .iter()
         .filter(|t| catalog.is_allowed(t))
         .filter(|t| delegation.map_or(true, |g| g.iter().any(|x| x == *t)))
         .filter(|t| catalog.risk_of(t).map_or(false, |r| r <= cap))
         .filter(|t| is_live(t))
-        .filter(|t| resolved_requested.as_deref().map_or(true, |r| r.iter().any(|x| x == *t)))
+        .filter(|t| requested.map_or(true, |r| r.iter().any(|x| x == *t)))
         .cloned()
         .collect()
 }
@@ -123,7 +112,7 @@ mod tests {
         let c = fixture();
         let candidates = vec!["mcp:pg/pg_query".into(), "native/fs_write".into(), "native/unlisted".into()];
         let live = |t: &str| t != "native/fs_write";
-        let eff = effective_tools(&c, &candidates, true, None, Some(&["pg_query".into()]), &live);
+        let eff = effective_tools(&c, &candidates, true, None, Some(&["mcp:pg/pg_query".into()]), &live);
         assert_eq!(eff, vec!["mcp:pg/pg_query".to_string()]);
     }
 

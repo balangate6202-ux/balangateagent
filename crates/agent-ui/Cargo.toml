@@ -8,7 +8,8 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
-agent-runtime = { path = "../agent-runtime" }
+# desktop-office-pack adds the web search module (SearXNG provider) on top of the default code-pack.
+agent-runtime = { path = "../agent-runtime", features = ["desktop-office-pack"] }
 agent-core = { path = "../agent-core" }
 serde_json = "1"
 anyhow = "1"

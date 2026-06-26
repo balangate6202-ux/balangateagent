@@ -211,6 +211,83 @@ impl SearchProvider for TavilyProvider {
     }
 }
 
+/// Parse a SearXNG `/search?format=json` response into results.
+pub fn parse_searxng(value: &Value, retrieved_at: &str) -> Vec<SearchResult> {
+    value
+        .get("results")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| SearchResult {
+                    title: string_field(item, "title"),
+                    url: string_field(item, "url"),
+                    published: item
+                        .get("publishedDate")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    snippet: string_field(item, "content"),
+                    provider: "searxng".into(),
+                    retrieved_at: retrieved_at.to_owned(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Self-hosted SearXNG provider — keyless, points at a local instance's JSON API
+/// (`{base}/search?q=...&format=json`). The instance is local, so the request bypasses
+/// the system proxy. Parser is unit-tested; the network call is not.
+pub struct SearxngProvider {
+    client: reqwest::Client,
+    base_url: String,
+    /// Comma-separated engine list (e.g. "bing,brave,duckduckgo"); `None` = instance default.
+    /// Pinning engines avoids CAPTCHA-prone ones returning nothing on a flagged proxy IP.
+    engines: Option<String>,
+}
+
+impl SearxngProvider {
+    pub fn new(base_url: impl Into<String>, engines: Option<String>) -> Self {
+        Self {
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("searxng client builds"),
+            base_url: base_url.into(),
+            engines,
+        }
+    }
+}
+
+impl SearchProvider for SearxngProvider {
+    fn name(&self) -> &str {
+        "searxng"
+    }
+
+    fn search<'a>(&'a self, query: &'a str) -> SearchFuture<'a> {
+        Box::pin(async move {
+            let url = format!("{}/search", self.base_url.trim_end_matches('/'));
+            let mut params: Vec<(&str, &str)> = vec![("q", query), ("format", "json")];
+            if let Some(engines) = &self.engines {
+                params.push(("engines", engines));
+            }
+            let response = self
+                .client
+                .get(&url)
+                .query(&params)
+                .header("Accept", "application/json")
+                .send()
+                .await?;
+            if !response.status().is_success() {
+                bail!("searxng returned HTTP {}", response.status());
+            }
+            let body = response.json::<Value>().await?;
+            Ok(parse_searxng(&body, &now_unix()))
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,6 +340,22 @@ mod tests {
         assert_eq!(parsed[1].published, None);
         assert_eq!(parsed[0].provider, "tavily");
         assert_eq!(parsed[0].retrieved_at, "123");
+    }
+
+    #[test]
+    fn parses_searxng_results() {
+        let body = json!({
+            "results": [
+                {"title": "Claude", "url": "https://claude.com", "content": "AI by Anthropic", "publishedDate": "2026-06-01"},
+                {"title": "No date", "url": "https://n.test", "content": "x"}
+            ]
+        });
+        let parsed = parse_searxng(&body, "123");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].published.as_deref(), Some("2026-06-01"));
+        assert_eq!(parsed[1].published, None);
+        assert_eq!(parsed[0].provider, "searxng");
+        assert_eq!(parsed[0].snippet, "AI by Anthropic");
     }
 
     #[test]

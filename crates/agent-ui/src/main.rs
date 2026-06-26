@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_core::{ApprovalCard, ConnectorCapability};
+use agent_runtime::search::{SearchExecutor, SearxngProvider, WebSearch};
 use agent_runtime::{
     component_views, AgentOutcome, AgentSession, ComponentRegistry, ComponentView,
     CompositeExecutor, Config, LlamaProvider, LocalModelConfig, LocalModelServer, ShellExecutor,
@@ -123,8 +124,30 @@ fn build_chat_registry(root: &str) -> ToolRegistry {
             capability: read_only,
             uses_workspace: false,
             parameters_schema: json!({"type":"object","properties":{"needle":{"type":"string"}},"required":["needle"],"additionalProperties":false}),
+        })
+        .register(ToolSpec {
+            function_name: "web_search".into(),
+            tool: "web".into(),
+            action: "search".into(),
+            description: "联网搜索当前/实时信息(最新事实、新闻、网页)。遇到需要外部最新信息、\
+                或自己不确定的问题时,先用它查证再作答,并引用来源。".into(),
+            // 只读、无外部副作用(只发查询、不改外部状态)→ L1 自动执行;查询出网前会过 egress 扫描。
+            capability: read_only,
+            uses_workspace: false,
+            parameters_schema: json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}),
         });
     registry
+}
+
+/// SearXNG 实例地址(默认本机容器);`SEARXNG_URL` 环境变量可覆盖,后续接入设置页。
+fn searxng_endpoint() -> String {
+    std::env::var("SEARXNG_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".to_owned())
+}
+
+/// 固定到可靠引擎(Bing 主力,brave/ddg 补充);CN 网络 + 代理出口下 google/startpage 易触 CAPTCHA。
+/// `SEARXNG_ENGINES` 可覆盖,后续接入设置页。
+fn searxng_engines() -> Option<String> {
+    Some(std::env::var("SEARXNG_ENGINES").unwrap_or_else(|_| "bing,brave,duckduckgo".to_owned()))
 }
 
 /// 对话视图:**只读工具 agent**(自动用 取日期 / 读文件 / [后续]联网搜索 等只读工具作答)。
@@ -137,9 +160,14 @@ async fn chat(state: State<'_, AppState>, message: String) -> Result<String, Str
     }
     let root = state.config.workspace.root.clone();
     let model = LlamaProvider::new(&state.model_endpoint, &state.model_label, 0.3);
+    let web_search = WebSearch::new(vec![Box::new(SearxngProvider::new(
+        searxng_endpoint(),
+        searxng_engines(),
+    ))]);
     let executor = CompositeExecutor::new()
         .route("fs", WorkspaceExecutor::new(&root).map_err(|e| e.to_string())?)
-        .route("clock", ClockExecutor);
+        .route("clock", ClockExecutor)
+        .route("web", SearchExecutor::new(web_search));
     let mut session = AgentSession::new(model, build_chat_registry(&root), executor);
     session.set_streaming(false);
     match session.start(&message).await.map_err(|e| e.to_string())? {

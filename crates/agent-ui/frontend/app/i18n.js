@@ -8,6 +8,7 @@ const STRINGS = {
     await_approval: "等待审批", status: "状态", task: "任务", answer: "回答", error: "错误",
     cancelled: "已取消", coming: "即将推出",
     plan_mode: "计划模式", plan_title: "建议的计划", approve_plan: "批准执行", reject_plan: "拒绝", reject_reason: "说说哪里要改…",
+    mcp_servers: "已连接的 MCP 服务器", mcp_tools: "个工具", mcp_empty: "暂无已连接的 MCP 服务器",
   },
   en: {
     chat: "Chat", workflow: "Workflow", collab: "Collab", skills: "Skills", mcp: "MCP", settings: "Settings",
@@ -17,6 +18,7 @@ const STRINGS = {
     await_approval: "Awaiting approval", status: "Status", task: "Task", answer: "Answer", error: "Error",
     cancelled: "Cancelled", coming: "Coming soon",
     plan_mode: "Plan mode", plan_title: "Proposed plan", approve_plan: "Approve", reject_plan: "Reject", reject_reason: "What should change…",
+    mcp_servers: "Connected MCP servers", mcp_tools: "tools", mcp_empty: "No connected MCP servers",
   },
 };
 

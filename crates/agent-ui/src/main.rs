@@ -361,6 +361,28 @@ fn list_providers(state: State<'_, AppState>) -> Vec<Value> {
         .collect()
 }
 
+/// Read-only: the connected MCP servers and their discovered tools, for the MCP management
+/// view. Tool capability/risk is kernel-owned and not exposed here as declarable.
+#[tauri::command]
+async fn list_mcp(state: State<'_, AppState>) -> Result<Value, String> {
+    let mcp = state.mcp.lock().await;
+    let servers: Vec<Value> = mcp
+        .iter()
+        .map(|conn| {
+            json!({
+                "server_id": conn.server_id,
+                "tool_count": conn.tools.len(),
+                "tools": conn
+                    .tools
+                    .iter()
+                    .map(|tool| json!({"name": tool.name, "description": tool.description}))
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    Ok(json!({ "servers": servers }))
+}
+
 #[tauri::command]
 async fn start_task(
     app: AppHandle,
@@ -873,6 +895,7 @@ fn main() {
             cancel,
             list_components,
             list_providers,
+            list_mcp,
             model_status,
             approve_plan,
             reject_plan

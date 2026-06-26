@@ -3,6 +3,7 @@
 import { html, render, useState } from "../vendor/preact-htm.standalone.js";
 import { t, setLang, getLang } from "./i18n.js";
 import { ChatView } from "./chat.js";
+import { McpView } from "./mcp.js";
 
 const NAV = [
   ["chat", "💬"],
@@ -20,7 +21,9 @@ function App() {
   const body =
     view === "chat"
       ? html`<${ChatView} />`
-      : html`<div class="placeholder-view">${t(view)} · ${t("coming")}</div>`;
+      : view === "mcp"
+        ? html`<${McpView} />`
+        : html`<div class="placeholder-view">${t(view)} · ${t("coming")}</div>`;
 
   return html`
     <div class="shell">

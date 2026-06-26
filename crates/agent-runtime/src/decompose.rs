@@ -15,6 +15,47 @@ pub struct SubTask {
     pub instruction: String,
 }
 
+/// Split a large, already-structured task into sub-tasks by its OWN section markers — `【…】`
+/// blocks or markdown `##`/`###` headers — WITHOUT feeding the whole thing to the model (a huge
+/// pasted template would overflow the context just to be decomposed). Each section becomes one
+/// sub-task carrying that section's text. Returns empty if fewer than 2 sections are found
+/// (then the caller falls back to model decomposition for small/unstructured inputs).
+pub fn structural_split(task: &str) -> Vec<SubTask> {
+    let lines: Vec<&str> = task.lines().collect();
+    let is_header = |line: &str| {
+        let t = line.trim();
+        (t.starts_with('【') && t.contains('】')) || t.starts_with("## ") || t.starts_with("### ")
+    };
+    let headers: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| is_header(l))
+        .map(|(i, _)| i)
+        .collect();
+    if headers.len() < 2 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (k, &start) in headers.iter().enumerate() {
+        let end = headers.get(k + 1).copied().unwrap_or(lines.len());
+        let body = lines[start..end].join("\n");
+        let title: String = lines[start]
+            .trim()
+            .trim_matches(|c| c == '【' || c == '】' || c == '#' || c == ' ')
+            .chars()
+            .take(24)
+            .collect();
+        out.push(SubTask {
+            title,
+            instruction: format!(
+                "这是一份完整报告中的一段。请**只完成这一段**(需要数据就用工具查询),\
+                 严格按下面的小标题与要求输出,不要写其它段:\n{body}"
+            ),
+        });
+    }
+    out
+}
+
 /// Ask the model to break `task` into at most `max_steps` ordered sub-tasks as strict JSON.
 pub async fn decompose_task(
     model: &mut impl Model,

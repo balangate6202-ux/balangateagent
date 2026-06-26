@@ -75,7 +75,7 @@ pub use conversation::{
     COMPACT_KEEP_TOKENS, COMPACT_TRIGGER_TOKENS, ConversationStore, bound_tool_result,
     estimate_tokens, plan_compaction,
 };
-pub use decompose::{SubTask, assemble_report, decompose_task};
+pub use decompose::{SubTask, assemble_report, decompose_task, structural_split};
 pub use dispatch::{Dispatch, ToolExecutor, ToolRegistry, ToolSpec, dispatch_tool_call};
 pub use egress_guard::{EgressDecision, SecretFinding, screen as screen_egress};
 pub use injection_guard::{InjectionFinding, frame_untrusted, scan_injection};

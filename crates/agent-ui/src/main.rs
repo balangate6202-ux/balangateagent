@@ -433,9 +433,19 @@ async fn run_deep_task(
     message: &str,
 ) -> Result<Value, String> {
     let mut planner = LlamaProvider::new(&state.model_endpoint, &state.model_label, 0.2);
-    let steps = agent_runtime::decompose_task(&mut planner, message, 10)
-        .await
-        .map_err(|e| format!("分解失败:{e}"))?;
+    // A huge structured input (e.g. a ~52k-token report template) can't be fed to the model
+    // just to decompose it — split it deterministically by its own 【…】/## section markers
+    // (no model, no overflow). Fall back to model decomposition for small/unstructured tasks.
+    let steps = {
+        let structural = agent_runtime::structural_split(message);
+        if structural.len() >= 2 {
+            structural
+        } else {
+            agent_runtime::decompose_task(&mut planner, message, 10)
+                .await
+                .map_err(|e| format!("分解失败:{e}"))?
+        }
+    };
     let titles: Vec<String> = steps.iter().map(|s| s.title.clone()).collect();
     let _ = app.emit("chat-step", json!({"phase":"plan","titles":titles}));
 

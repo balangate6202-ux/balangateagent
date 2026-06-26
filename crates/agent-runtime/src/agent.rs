@@ -309,6 +309,14 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
     /// model is steered toward read-only research plus the two plan-control tools.
     pub fn set_planning_mode(&mut self, on: bool) {
         self.planning_only = on;
+        // Nudge the model to actually plan: lay out todos, submit via exit_plan_mode, and do
+        // nothing side-effecting before approval. Appended once (idempotent).
+        if on && !self.system_prompt.contains("[PLAN_MODE]") {
+            self.system_prompt.push_str(
+                "\n\n[PLAN_MODE] 现在处于计划模式:先用 todo_write 列出步骤,再用 exit_plan_mode 提交\
+                 计划等用户批准;批准前不要执行任何有副作用的操作(写文件、跑命令、外发)。只读查询可先做。",
+            );
+        }
     }
 
     /// The current todo list, as last rewritten by the model's `todo_write` tool.

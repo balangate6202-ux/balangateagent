@@ -1,6 +1,6 @@
 # AgentInterpreter 脊柱(SP-A)设计 — v3(单一权威协议)
 
-**状态:** 设计评审中(协议待冻结:consolidation + 协议补全完成、故障注入测试通过后冻结)
+**状态:** ✅ **SP-A v1 核心协议冻结**(§2)。五轮评审收敛,无阻塞项;后续只在实现期落 §10 占位类型,公共接口不再增删。下一步:writing-plans → 故障注入驱动原型。
 **日期:** 2026-06-27
 **分解:** AgentInterpreter 运行时的 **SP-A(脊柱)**;SP-B(IntentParser)/SP-C(CapabilityResolver+ParameterBinder)/SP-D(ResultNormalizer)各自立 spec。
 
@@ -10,7 +10,9 @@
 
 > **v3 变更**:消除 v2 双重权威 —— §2 唯一权威。补全副作用恢复动作、幂等调用身份、审批按调用世代复用、验证器三拆、语义节点强制无副作用、taint 枚举、资源锁模板。
 >
-> **v4 变更(冻结前最后一轮,4 条冻结条件)**:① **NodeExecutor 拆 prepare/execute 两阶段**(调度器在 execute 前拿 PreparedInvocation 加锁/查审批,解循环依赖);② **WAL 两事务**(执行前落 `InvocationStarted`,封死"工具完成但回执丢失"崩溃窗口 → 恢复判 `Unknown`);③ **DataEnvelope 贯穿**(输出也是 DataEnvelope、`NodeCtx.inputs` 参数级 map、taint sink 规则);④ **恢复操作走标准管线**(`RecoveryInvocation` 经 prepare→execute,补偿不旁路审计)。另:动态改图 v1 移除(方案 A);ApprovalReceipt 加签名 + 按 id 从 store 读;ExecutorIdentity 取代裸 tool_id;SubAgentExecutionSummary 表混合 EffectState;ExecNode 加 pre/postconditions;ExecGraph 加 protocol/compiler/task_spec 元数据;Termination 去重;三类节点措辞更正。
+> **v5 变更(冻结轮,6 条 + 清理)**:① AwaitingApproval 携带并持久化 `PreparedInvocation`(恢复不重 prepare);② `prepared_at/expires_at/policy_epoch/authority_epoch/prepared_hash` + `revalidate()` 堵 TOCTOU;③ ApprovalSubject 用 `executor_fingerprint`(Tool/Model/SubAgent 同一审批协议);④ 崩溃 Unknown 按 `side_effect` 分流(Pure/ReadOnly 可重试),超时/取消同规则;⑤ Interpreter 运行到静止点 `QuiescentRunStatus` + `status()`,`WaitingForHuman` 泛化审批;⑥ InputBinding `InputSource`(Task/Node/Constant/SecretRef)+ 放宽 Required 规则(只约束必需输入)。清理:NodeOutcome 去掉 prepare 阶段结果、`PrepareError` Transient/Permanent、全协议 Hash 规范(JCS+BLAKE3+小写hex)、审批签名加 `key_id/algorithm`、TraceEnvelope 加 `run_id`、审计脱敏(`PreparedInvocationDigest`)、多锁按序获取。
+>
+> **v4 变更(4 条冻结条件)**:① **NodeExecutor 拆 prepare/execute 两阶段**(调度器在 execute 前拿 PreparedInvocation 加锁/查审批,解循环依赖);② **WAL 两事务**(执行前落 `InvocationStarted`,封死"工具完成但回执丢失"崩溃窗口 → 恢复判 `Unknown`);③ **DataEnvelope 贯穿**(输出也是 DataEnvelope、`NodeCtx.inputs` 参数级 map、taint sink 规则);④ **恢复操作走标准管线**(`RecoveryInvocation` 经 prepare→execute,补偿不旁路审计)。另:动态改图 v1 移除(方案 A);ApprovalReceipt 加签名 + 按 id 从 store 读;ExecutorIdentity 取代裸 tool_id;SubAgentExecutionSummary 表混合 EffectState;ExecNode 加 pre/postconditions;ExecGraph 加 protocol/compiler/task_spec 元数据;Termination 去重;三类节点措辞更正。
 
 ---
 
@@ -68,12 +70,18 @@ pub struct ResolvedResourceClaim { pub key: String, pub access: AccessMode } // 
 pub enum ApprovalMode { Never, OncePerInvocation, OncePerNode, Always }
 pub struct ApprovalPolicy { pub reason: String, pub mode: ApprovalMode, pub min_risk: RiskLevel, pub ttl: Duration }
 
+pub enum InputSource {
+    Task { json_pointer: String },                       // 首节点:来自 TaskSpec / 用户输入
+    Node { node_id: String, json_pointer: String },      // 上游节点输出
+    Constant { value: serde_json::Value },
+    SecretRef { secret_id: String },                     // 不内联密钥,运行时解析
+}
 pub struct InputBinding {
-    pub from_node: String,
-    pub json_pointer: String,   // RFC 6901,不留实现自由发挥
+    pub source: InputSource,
     pub as_param: String,
     pub required: bool,
     pub default: Option<serde_json::Value>,
+    // json_pointer 用 RFC 6901。绑定为 required:false 或带 default 时,可依赖 Optional 上游(见 validate_structure)。
 }
 
 pub struct ExecNode {
@@ -160,16 +168,33 @@ pub struct PreparedInvocation {
     pub executor: ExecutorIdentity,
     pub normalized_args: serde_json::Value, pub normalized_args_hash: String,
     pub authority: CapabilityGrant, pub policy_hash: String,
-    pub resource_claims: Vec<ResolvedResourceClaim>,   // 已绑参数 → 真实锁键
+    pub resource_claims: Vec<ResolvedResourceClaim>,   // 已绑参数 → 真实锁键(获取按规范化 key 排序、一次性、失败全释放)
     pub approval_subject: Option<ApprovalSubject>,
     pub idempotency_key: Option<String>,
+    // TOCTOU 再验证锚点(prepare 与 execute 间可能数分钟,期间撤权/策略收紧/工具改版/审批过期):
+    pub prepared_at: DateTime<Utc>, pub expires_at: DateTime<Utc>,
+    pub policy_epoch: u64, pub authority_epoch: u64,
+    pub prepared_hash: String,                          // 整体完整性指纹
 }
-pub enum PrepareOutcome { AwaitingApproval { token: String }, CapabilityMissing, Denied } // prepare 即可判定的早退
+// prepare 返回:AwaitingApproval 必须【携带并持久化】PreparedInvocation(否则恢复时重 prepare 可能换工具/参数,审批失去绑定对象)。
+pub enum PrepareResult {
+    Ready(PreparedInvocation),
+    AwaitingApproval { token: String, prepared: PreparedInvocation },
+    CapabilityMissing { capability_ref: String, detail: String },
+    Denied { reason: String },
+    Failed(PrepareError),                               // resolver/策略库/Secret store 临时故障 ≠ 缺能力
+}
+pub enum PrepareError { Transient(String), Permanent(String) }
 
+// 执行前(取锁后、写 InvocationStarted 前)轻量再验证:prepared_hash 一致 ∧ 审批仍有效 ∧
+//   policy_epoch/authority_epoch 未变 ∧ 工具版本仍在 ∧ 未过 expires_at。任一变 → 废弃此 PreparedInvocation、
+//   execution_generation+1、重新 prepare(必要时重新审批)。否则"检查时允许、使用时已不允许"。
+
+// NodeOutcome 只装【执行阶段】结果;缺能力/拒绝/待审批属 PrepareResult,不在此重复。
 pub enum NodeOutcome {
-    Success(DataEnvelope),                              // 输出也带 provenance/trust/taint/schema_id,链路不断
+    Success(DataEnvelope),                              // 输出带 provenance/trust/taint/schema_id,链路不断
     SchemaViolation { detail: String },
-    ToolError(ExecutionError), CapabilityMissing, Denied, AwaitingApproval { token: String },
+    ExecutionError(ExecutionError),
 }
 pub struct ExecutionReceipt {
     pub invocation_id: String, pub executor: ExecutorIdentity, pub attempt: u32,
@@ -191,14 +216,18 @@ pub struct SubAgentExecutionSummary {
 pub struct ApprovalSubject {
     pub run_id: String, pub graph_revision: u32, pub node_id: String,
     pub invocation_generation: u32,        // 绑世代而非 attempt → 同一逻辑调用的技术重试复用审批
-    pub resolved_tool_id: String, pub normalized_args_hash: String, pub idempotency_key_hash: Option<String>,
+    pub executor_fingerprint: String,      // = canonical_hash(ExecutorIdentity);Tool/Model/SubAgent 同一审批协议
+    pub normalized_args_hash: String, pub idempotency_key_hash: Option<String>,
     pub capability_grant_hash: String, pub policy_hash: String, pub expires_at: DateTime<Utc>,
 }
 pub enum ApprovalDecision { Approved, Denied }
 pub struct ApprovalReceipt {
     pub approval_id: String, pub subject: ApprovalSubject, pub decision: ApprovalDecision,
-    pub approver_id: String, pub approved_at: DateTime<Utc>, pub signature: String, // HMAC/签名防伪造
+    pub approver_id: String, pub approved_at: DateTime<Utc>,
+    pub signature: String, pub signature_algorithm: String, pub key_id: String, // 防伪造 + 支持密钥轮换
 }
+// 【全协议 Hash 规范】所有 *_hash / *_checksum / fingerprint / prepared_hash:
+//   JSON 规范化 RFC 8785 (JCS) → BLAKE3 → 小写十六进制;字符串 UTF-8。固定一种,跨版本可复现。
 // Runtime 【按 approval_id 从 store 读取 / 校验签名】,不信任外部提交的完整 Receipt 对象(否则可伪造)。
 // 工具/参数/权限/策略/图revision/世代 任一变化或过期 → 原审批失效,重申。技术重试(attempt+1,世代不变)复用。
 // 审批【触发】= 多方取最严:effective = max(skill.requires_approval, system_policy, tenant/user_policy,
@@ -252,7 +281,10 @@ impl BudgetLedger {
 // Termination 只装【异常】终止原因(Completed 是 RunStatus,不重复);Step 耗尽即 StepExhausted(不再 BudgetExhausted(Step) 重复)。
 pub enum Termination { StepExhausted, ApprovalDenied, Unrecoverable(String) }
 pub enum ReplayMode { TraceReplay, ReExecution }
-pub enum RunStatus { Running, WaitingForApproval { tokens: Vec<String> }, Completed, PartiallyCompleted, Failed(Termination), Cancelled }
+// 人工介入请求(审批只是其一;RequestHumanDecision 不一定是审批):
+pub enum HumanRequest { Approval { token: String }, Decision { invocation_id: String, reason: String } }
+// start/resume 运行到【静止点】才返回(模式 A);RunStatus::Running 不作为返回值出现 → 用 QuiescentRunStatus。
+pub enum QuiescentRunStatus { Completed, WaitingForHuman { requests: Vec<HumanRequest> }, PartiallyCompleted, Failed(Termination), Cancelled }
 ```
 
 ### 2.6 trait + 三验证器 + 并发/trace
@@ -261,36 +293,45 @@ pub enum RunStatus { Running, WaitingForApproval { tokens: Vec<String> }, Comple
 pub trait SkillCompiler { fn compile(&self, skill: &SkillManifest, task: &TaskSpec) -> Result<ExecGraph, CompileError>; }
 /// 两阶段:prepare(resolve→bind→算锁/审批/幂等键,产 PreparedInvocation)→ 调度器加锁/查审批 → execute(纯执行,产回执)。
 pub trait NodeExecutor {
-    async fn prepare(&self, req: &PrepareRequest) -> Result<PreparedInvocation, PrepareOutcome>;
+    async fn prepare(&self, req: &PrepareRequest) -> PrepareResult;       // AwaitingApproval 携带 prepared
+    async fn revalidate(&self, inv: &PreparedInvocation) -> Result<(), PrepareResult>; // 取锁后/execute 前 TOCTOU 再验
     async fn execute(&self, inv: &PreparedInvocation) -> ExecutionReceipt;
 }
 pub trait Evaluator { fn evaluate(&self, node: &ExecNode, receipt: &ExecutionReceipt) -> Verdict; } // 据 post/preconditions + receipt 判业务成功
 pub trait RecoveryManager { fn recover(&self, ctx: &RecoveryContext, ledger: &mut BudgetLedger) -> RecoveryAction; }
-pub trait Interpreter {
-    async fn start(&self, req: RunRequest) -> RunStatus;
-    async fn resume(&self, run_id: &str, ev: ExternalEvent) -> RunStatus;
-    async fn cancel(&self, run_id: &str) -> RunStatus;
+pub trait Interpreter {                                  // 模式 A:运行到静止点才返回
+    async fn start(&self, req: RunRequest) -> QuiescentRunStatus;
+    async fn resume(&self, run_id: &str, ev: ExternalEvent) -> QuiescentRunStatus; // 审批/人工/外部事件
+    async fn cancel(&self, run_id: &str) -> CancelResult;
+    async fn status(&self, run_id: &str) -> RunSnapshot;  // 不推进,只读当前快照
 }
 
 // 三验证器(validate() 不能既看图又看运行态又看权限 → 拆三个职责)
 pub trait GraphValidator           { fn validate_structure(&self, g: &ExecGraph) -> Result<(), GraphError>; }
 // validate_structure 校验:无环 / 无悬空 InputBinding / Semantic∧!Pure 拒 /
-//   criticality↔依赖一致性:Required 节点经 InputBinding 可达的所有上游必须也是 Required
-//   (否则 Optional 上游被审批否决→局部 Block,而 Required 下游永远等不到输入→死结)。
+//   criticality↔依赖一致性:Required 节点的【必需输入】(required:true 且无 default 的 InputBinding)
+//   其上游必须也是 Required;非必需输入或带 default 的绑定【允许】依赖 Optional 上游
+//   (否则 Optional 上游被否决→局部 Block,而 Required 下游必需输入永远等不到→死结)。
 pub trait GraphTransitionValidator { fn validate_transition(&self, cur: &RunSnapshot, cand: &ExecGraph) -> Result<(), TransitionError>; } // 不改Done/不删Committed/不复活Blocked/base一致
 pub trait PolicyValidator          { fn validate_authority_delta(&self, cur: &AuthorityEnvelope, cand: &ExecGraph) -> Result<(), PolicyError>; } // 不扩权/不扩预算/不废审批回执
 
 // 并发与可重放
 pub struct ConcurrencyLimits { pub semantic: usize, pub deterministic: usize, pub subagent: usize }
 pub struct LogicalOrder { pub graph_revision: u32, pub topo_rank: u32, pub node_id: String, pub attempt: u32, pub phase: DecisionPhase }
-// 统一事件信封:commit_seq 覆盖【所有】持久化事件(不只 Decision),写前日志才能定位崩溃窗口。
-pub struct TraceEnvelope { pub commit_seq: u64, pub at: DateTime<Utc>, pub logical_order: Option<LogicalOrder>, pub event: TraceEvent }
+// 统一事件信封:commit_seq 覆盖【所有】持久化事件(不只 Decision),每 run 内单调递增;写前日志才能定位崩溃窗口。
+pub struct TraceEnvelope { pub run_id: String, pub commit_seq: u64, pub at: DateTime<Utc>, pub logical_order: Option<LogicalOrder>, pub event: TraceEvent }
 pub enum TraceEvent {
-    InvocationPrepared(PreparedInvocation),
-    InvocationStarted { invocation_id: String },   // 写前日志:工具调用前落盘 → 崩溃后据此判 Unknown
+    InvocationPrepared(PreparedInvocationDigest), // 【脱敏】:不裸存 normalized_args(可能含 APIKey/密码/PII/账户/文件内容)
+    InvocationStarted { invocation_id: String },  // 写前日志:工具调用前落盘 → 崩溃后据此判 Unknown
     InvocationFinished(ExecutionReceipt),
     Decision(DecisionKind),
     ApprovalRequested(ApprovalSubject), ApprovalResolved(ApprovalReceipt),
+}
+// 审计只存指纹/脱敏摘要/SecretRef/密文引用,不存原始参数:
+pub struct PreparedInvocationDigest {
+    pub identity: InvocationIdentity, pub executor: ExecutorIdentity,
+    pub normalized_args_hash: String, pub prepared_hash: String,
+    pub resource_keys: Vec<String>, pub approval_subject: Option<ApprovalSubject>,
 }
 ```
 
@@ -304,15 +345,16 @@ pub enum TraceEvent {
 ```
 prepare(PrepareRequest) → PreparedInvocation | PrepareOutcome(早退:AwaitingApproval/CapabilityMissing/Denied)
   ├ 审批门:effective_approval(§2.4 多方取严)命中 → Runtime 按 approval_subject 的
-  │   (resolved_tool_id/normalized_args_hash/capability_grant_hash/policy_hash/invocation_generation 全等 ∧ 未过期)
-  │   从 store 读匹配的【已签名】ApprovalReceipt 并验签:命中→放行;否则→ AwaitingApproval{token},节点 Suspended,调度其它节点。
+  │   (executor_fingerprint/normalized_args_hash/capability_grant_hash/policy_hash/invocation_generation 全等 ∧ 未过期)
+  │   从 store 读匹配的【已签名】ApprovalReceipt 并验签:命中→放行;否则→ AwaitingApproval{token, prepared},节点 Suspended(持久化 prepared),调度其它节点。
   │   (这是 P0-4 生效点:ApprovalSubject 定义"绑什么",此处比对+验签才是"绑定如何被强制"。)
   └ 调度器据 PreparedInvocation.resource_claims 取锁(同 key 串行)
 事务一(执行前):存 PreparedInvocation + idempotency_key、节点→Running、consume(Step)、写 InvocationStarted、commit
 execute(PreparedInvocation) → 真实调用外部工具/模型/子Agent(事务外)
 事务二(执行后):写 InvocationFinished(ExecutionReceipt)、evaluate、改状态、写 Decision、commit
 ```
-两事务之间崩溃(有 InvocationStarted、无 InvocationFinished)→ 恢复时该调用 `EffectState=Unknown`,禁盲目重试。
+两事务之间崩溃(有 InvocationStarted、无 InvocationFinished)→ 恢复按节点 `side_effect` 分流(非一律 Unknown):
+`Pure` → 受预算重试;`ReadOnly` → 默认重试(若读取本身计费/受限,由工具策略覆盖);`Reversible`/`Irreversible` → `Unknown`(先查/人工,禁自动重试)。**超时/取消走同一规则,不得把超时简单当 `EffectState=None`。**
 
 **按 kind 分派(共 3 类;审批是前置门,不是第四类节点):**
 - **Deterministic**:prepare 解析+绑参+门控(六项交集)→ execute 运行工具 → `ExecutionReceipt`。
@@ -381,11 +423,18 @@ PolicyEnforcer=`evaluate_invocation`+`effective_tools`;SubAgent=`DelegationGrant
 | 重试携带幂等键(脊柱侧,SP-A 可测) | 重试复用同一 `idempotency_key` |
 | 工具尊重幂等键(外部侧,集成/契约测试) | 副作用只发生一次(依赖工具支持,非脊柱单独保证) |
 | 审批后参数被改 | 审批失效,重申 |
+| 审批挂起后恢复 | 复用持久化的同一 PreparedInvocation,不重 prepare 换工具 |
+| prepare 与 execute 间撤权/策略 epoch 变 | revalidate 拒绝 → 世代+1 重 prepare(TOCTOU 不漏) |
 | 审批过期 | 不执行 |
+| Model/SubAgent 节点需审批 | executor_fingerprint 绑定,同一审批协议生效 |
+| 审计事件落盘 | 不含原始参数(只 hash/SecretRef/脱敏) |
+| 多锁调用 | 按规范化 key 排序一次性获取,失败全释放(无死锁) |
 | 技术重试(attempt+1,世代不变) | 复用审批,不重弹卡片 |
 | Semantic 输出不合 schema | 回灌错误受限重试 |
 | 进程在扣预算后崩溃 | SQLite 恢复后预算与 trace 一致 |
-| 进程在工具完成、写回执前崩溃 | 进入 Unknown,不盲目重跑 |
+| 写节点工具完成、写回执前崩溃 | Reversible/Irreversible → Unknown,不盲目重跑 |
+| 纯计算/只读节点执行中崩溃 | Pure/ReadOnly → 受预算重试(不锁死) |
+| 调用超时/取消 | 按 side_effect 分流,不当作 EffectState=None |
 | 两节点同时写同一资源 | concurrency lock 强制串行 |
 | 存在 Suspended 节点 | 无关分支继续 |
 | 全部剩余 Suspended | 返回 WaitingForApproval,不空转 |
@@ -428,6 +477,6 @@ PolicyEnforcer=`evaluate_invocation`+`effective_tools`;SubAgent=`DelegationGrant
 |---|---|
 | **SP1 既有(crates/agent-runtime)** | `CapabilityAxis`、`CapabilityCatalog`、`CapabilityGrant`、`RiskLevel`、`SkillManifest`(+本 spec 加 `steps`)、`ToolAdapter`/`DiscoveredTool`、`KernelController`、`BudgetLedger`(本 spec 扩 `consume`) |
 | **autonomy 既有** | `TaskPlan`(适配复用,先一致性测试)、`DelegationGrant`、`ApprovalCard`、`evaluate_invocation` |
-| **本 spec 待定义(SP-A 实现期落具体结构)** | `Provenance`、`StepEvidence`、`ExecutionError`、`ResolvedTool`(+ `supports_status_query`)、`CompileError`/`GraphError`/`TransitionError`/`PolicyError`/`ReplanError`、`RunSnapshot`、`AuthorityEnvelope`、`RunRequest`、`ExternalEvent`、`DecisionKind`、`DecisionPhase`、`ExecEvent`、`TaskSpec`、`BudgetExhausted` |
+| **本 spec 待定义(SP-A 实现期落具体结构)** | `Provenance`、`StepEvidence`、`ExecutionError`、`ResolvedTool`(+ `supports_status_query`)、`CompileError`/`GraphError`/`TransitionError`/`PolicyError`、`RunSnapshot`、`AuthorityEnvelope`、`RunRequest`、`ExternalEvent`、`DecisionKind`、`DecisionPhase`、`ExecEvent`、`TaskSpec`、`BudgetExhausted`、`CancelResult` |
 
 `Provenance`(SP-A 待定义)初版至少含:`source_kind`(Tool/Model/SubAgent/User)、`source_id`、`produced_at`、`content_hash`,供 taint 合并与审计溯源。

@@ -15,6 +15,7 @@
 //!   multi-agent delegation packs (not yet implemented).
 
 // --- Core base (always compiled) ---
+pub mod tool_index;
 pub mod adapters;
 pub mod agent;
 pub mod embedding;
@@ -111,6 +112,7 @@ pub use prompt::{FragmentCategory, PromptAssembler, PromptFragment};
 pub use routing::{EgressCard, ModelRouter, ProviderConfig, RouteOutcome};
 pub use secret_store::{EnvSecretStore, MapSecretStore, SecretRef, SecretStore, SecretString};
 pub use skill::{SkillError, SkillManifest, activate as activate_skill, compute_checksum};
+pub use tool_index::{Retriever, ToolIndex};
 pub use todo::{TodoItem, TodoList, TodoStatus, parse_todo_write_args};
 pub use workflow::{
     ControlEntry, ControlNode, Edge, WorkflowGraph, WorkflowNode, gate_node, node_risk,

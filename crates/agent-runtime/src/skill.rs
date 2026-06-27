@@ -47,8 +47,10 @@ pub enum SkillError {
     SecretInFragment(String),
 }
 
-/// Canonical content used for the checksum: id, version, sorted grants, and each
-/// fragment's id+text. Independent of field/iteration order.
+/// Canonical content used for the checksum: id, version, sorted grants, each
+/// fragment's id+text, plus the kernel-consumed request fields (requested_tools,
+/// capability_axes, retrieval_doc). Independent of field/iteration order — the
+/// checksum must cover everything the kernel reads from an untrusted manifest.
 fn canonical_content(manifest: &SkillManifest) -> String {
     let mut grants = manifest.tool_grants.clone();
     grants.sort();
@@ -58,12 +60,25 @@ fn canonical_content(manifest: &SkillManifest) -> String {
         .map(|f| format!("{}={}", f.id, f.text))
         .collect();
     fragments.sort();
+    let mut requested = manifest.requested_tools.clone();
+    requested.sort();
+    // CapabilityAxis has no Ord; sort stable debug strings so manifest ordering
+    // cannot change the hash without adding Ord to the enum.
+    let mut axes: Vec<String> = manifest
+        .capability_axes
+        .iter()
+        .map(|axis| format!("{axis:?}"))
+        .collect();
+    axes.sort();
     format!(
-        "{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}",
         manifest.id,
         manifest.version,
         grants.join(","),
-        fragments.join("|")
+        fragments.join("|"),
+        requested.join(","),
+        axes.join(","),
+        manifest.retrieval_doc
     )
 }
 
@@ -237,6 +252,46 @@ mod tests {
         assert_eq!(
             validate(&skill, &registry(), &PromptAssembler::defaults()),
             Err(SkillError::SecretInFragment("leak".into()))
+        );
+    }
+
+    #[test]
+    fn checksum_covers_request_fields() {
+        use crate::intent::CapabilityAxis;
+        let base = SkillManifest {
+            id: "s".into(),
+            version: "1".into(),
+            fragments: vec![],
+            tool_grants: vec![],
+            checksum: String::new(),
+            requested_tools: vec!["pg_query".into()],
+            capability_axes: vec![CapabilityAxis::Read],
+            retrieval_doc: "doc".into(),
+        };
+        // capability_axes is kernel-consumed (drives retrieve_gate): tampering must
+        // change the checksum.
+        let mut axes_tampered = base.clone();
+        axes_tampered.capability_axes = vec![CapabilityAxis::Read, CapabilityAxis::Network];
+        assert_ne!(
+            compute_checksum(&base),
+            compute_checksum(&axes_tampered),
+            "capability_axes must be covered by the checksum"
+        );
+        // requested_tools is also part of integrity.
+        let mut tools_tampered = base.clone();
+        tools_tampered.requested_tools = vec!["pg_query".into(), "send_email".into()];
+        assert_ne!(
+            compute_checksum(&base),
+            compute_checksum(&tools_tampered),
+            "requested_tools must be covered by the checksum"
+        );
+        // retrieval_doc too.
+        let mut doc_tampered = base.clone();
+        doc_tampered.retrieval_doc = "different".into();
+        assert_ne!(
+            compute_checksum(&base),
+            compute_checksum(&doc_tampered),
+            "retrieval_doc must be covered by the checksum"
         );
     }
 

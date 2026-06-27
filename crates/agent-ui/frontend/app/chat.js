@@ -14,10 +14,10 @@ export function ChatView() {
   const [model, setModel] = useState("");
   const [busy, setBusy] = useState(false);
   const [text, setText] = useState("");
-  const [planMode, setPlanMode] = useState(false);
-  const [deepMode, setDeepMode] = useState(false);
   const [steps, setSteps] = useState(null);
+  const [thinking, setThinking] = useState(""); // live reasoning preview (Codex-style)
   const logRef = useRef(null);
+  const thinkRef = useRef(null);
   const streamRef = useRef(null); // id of the assistant bubble being streamed into, or null
 
   // Live answer streaming: append each `chat-token` to the current assistant bubble (created
@@ -44,6 +44,22 @@ export function ChatView() {
       if (unlisten) unlisten();
     };
   }, []);
+
+  // Live reasoning stream (Codex-style): append each `chat-thinking` fragment to a compact
+  // scrolling preview. Capped so a long chain-of-thought can't grow unbounded.
+  useEffect(() => {
+    let un;
+    listen("chat-thinking", (e) => {
+      const piece = (e.payload && e.payload.text) || "";
+      if (piece) setThinking((s) => (s + piece).slice(-4000));
+    }).then((fn) => (un = fn));
+    return () => un && un();
+  }, []);
+
+  // Auto-scroll the thinking preview to its latest line.
+  useEffect(() => {
+    if (thinkRef.current) thinkRef.current.scrollTop = thinkRef.current.scrollHeight;
+  }, [thinking]);
 
   // Live step events for deep-mode task decomposition progress.
   useEffect(() => {
@@ -73,11 +89,12 @@ export function ChatView() {
 
   useEffect(() => {
     if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
-  }, [log, busy]);
+  }, [log, busy, thinking, steps]);
 
   // Reconcile the final result with whatever streamed: a plan replaces the (empty) stream
   // bubble with a card; text finalizes the streamed bubble (or appends one if nothing streamed).
   function finalizeReply(reply) {
+    setThinking(""); // answer arrived → collapse the thinking preview
     if (reply && reply.kind === "plan") {
       setLog((l) => {
         const cleaned = l.filter((m) => !(m.id === streamRef.current && !m.body));
@@ -102,12 +119,13 @@ export function ChatView() {
     const message = text.trim();
     if (!message || busy) return;
     setSteps(null);
+    setThinking("");
     setLog((l) => [...l, { id: uid(), role: "user", body: message }]);
     setText("");
     setBusy(true);
     streamRef.current = null;
     try {
-      finalizeReply(await invoke("chat", { message, planMode, deep: deepMode }));
+      finalizeReply(await invoke("chat", { message }));
     } catch (error) {
       streamRef.current = null;
       setLog((l) => [...l, { id: uid(), role: "error", body: String(error) }]);
@@ -140,18 +158,13 @@ export function ChatView() {
 
   return html`
     <div class="chat">
-      <div class="chat-top">
-        ${t("status")}: ${busy ? t("thinking") : t("ready")}${model ? html`　·　模型: ${model}` : ""}
-        <label class="plan-toggle">
-          <input type="checkbox" checked=${planMode} onChange=${(e) => setPlanMode(e.target.checked)} />
-          ${t("plan_mode")}
-        </label>
-        <label class="plan-toggle">
-          <input type="checkbox" checked=${deepMode} onChange=${(e) => setDeepMode(e.target.checked)} />
-          ${t("deep_mode")}
-        </label>
-      </div>
       <div class="log" ref=${logRef}>
+        ${log.length === 0
+          ? html`<div class="chat-empty">
+              <div class="empty-title">${t("chat")}</div>
+              <div class="empty-sub">${t("chat_placeholder")}</div>
+            </div>`
+          : ""}
         ${log.map((m) =>
           m.role === "plan"
             ? html`
@@ -182,16 +195,33 @@ export function ChatView() {
               </li>`)}
             </ul>`
           : ""}
+        ${busy && thinking
+          ? html`<div class="thinking">
+              <div class="thinking-head"><span class="think-dot"></span>${t("thinking")}</div>
+              <div class="thinking-body" ref=${thinkRef}>${thinking}</div>
+            </div>`
+          : ""}
       </div>
-      <div class="composer">
-        <textarea
-          rows="2"
-          placeholder=${t("chat_placeholder")}
-          value=${text}
-          onInput=${(e) => setText(e.target.value)}
-          onKeyDown=${onKey}
-        ></textarea>
-        <button disabled=${busy} onClick=${send}>${t("send")}</button>
+      <div class="composer-wrap">
+        <div class="composer">
+          <textarea
+            rows="1"
+            placeholder=${t("chat_placeholder")}
+            value=${text}
+            onInput=${(e) => setText(e.target.value)}
+            onKeyDown=${onKey}
+          ></textarea>
+          <div class="composer-foot">
+            <span class="auto-hint">${t("auto_route_hint")}</span>
+            <div class="composer-right">
+              ${model ? html`<span class="model-tag">${model}</span>` : ""}
+              <button class="send-btn" disabled=${busy || !text.trim()} onClick=${send} title=${t("send")}>
+                ${busy ? "…" : "↑"}
+              </button>
+            </div>
+          </div>
+        </div>
+        <div class="composer-status">${busy ? t("thinking") : t("ready")}</div>
       </div>
     </div>
   `;

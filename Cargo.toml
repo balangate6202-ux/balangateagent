@@ -4,6 +4,7 @@ members = [
     "crates/agent-core",
     "crates/agent-host",
     "crates/agent-runtime",
+    "crates/interpreter-protocol",
     "crates/n8n-client",
     "crates/secret-store",
 ]

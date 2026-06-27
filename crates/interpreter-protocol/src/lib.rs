@@ -13,5 +13,6 @@ pub mod hash;
 
 pub mod approval;
 pub mod data;
+pub mod budget;
 pub mod graph;
 pub mod program;

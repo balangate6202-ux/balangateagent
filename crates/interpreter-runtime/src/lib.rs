@@ -17,4 +17,5 @@
 pub mod adapter;
 pub mod binder;
 pub mod compiler;
+pub mod resolver;
 pub mod validate;

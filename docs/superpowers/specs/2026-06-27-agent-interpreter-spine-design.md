@@ -203,6 +203,8 @@ pub struct ApprovalReceipt {
 // 工具/参数/权限/策略/图revision/世代 任一变化或过期 → 原审批失效,重申。技术重试(attempt+1,世代不变)复用。
 // 审批【触发】= 多方取最严:effective = max(skill.requires_approval, system_policy, tenant/user_policy,
 //   tool_requirement, env_policy, side_effect 达系统强制审批级)。第三方 Skill 不填 requires_approval 也绕不过。
+// policy_hash = hash(effective_approval 的【全部输入来源】),非只 skill 那一份 → 批准后任一方(如 tenant)
+//   收紧策略,旧审批 policy_hash 失配即失效重申(否则可能基于过期的策略组合放行)。
 ```
 
 ### 2.5 判定 / 恢复 / 预算 / 终止
@@ -228,6 +230,8 @@ pub enum RecoveryAction {
 }
 pub enum RecoveryOperationKind { QueryStatus, CommitPrepared, RollbackPrepared, Compensate }
 pub struct RecoveryInvocation { pub parent_invocation_id: String, pub kind: RecoveryOperationKind, pub capability_ref: String }
+// ResolvedTool 带 supports_status_query: bool。QueryInvocationStatus 只对支持者发;
+// 不支持的工具 Unknown 直接 → RequestHumanDecision(不空转一轮)。Unknown 最危险(可能已下单),路径要直。
 pub struct RecoveryContext<'a> {
     pub node: &'a ExecNode, pub attempt: u32, pub failure: &'a FailureClass,
     pub receipt: Option<&'a ExecutionReceipt>,    // 副作用状态 —— 安全重试前提
@@ -241,7 +245,9 @@ impl BudgetLedger {
     /// consume-time 局部检查:某类不足只禁该类动作(返 Err 转下一恢复路径);唯 Step 耗尽 = 全局终止。
     pub fn consume(&mut self, kind: BudgetKind, amount: u32) -> Result<(), BudgetExhausted>;
     pub fn carve(&mut self, child: BudgetLedger) -> Result<BudgetLedger, BudgetExhausted>; // 子≤父剩余,父扣减
-    pub fn settle(&mut self, child_remaining: BudgetLedger); // 子正常退出归还;崩溃未确认 → 不归还(fail-closed,见 §8)
+    pub fn settle(&mut self, child_remaining: BudgetLedger); // 无条件归还余额给父;settle 内【不】判崩溃
+    // fail-closed 机制:carve 时父已扣减;崩溃 = settle 没机会跑 = 余额停在已扣减态 = 自然不归还。
+    // 实现者勿在 settle 内写"崩溃分支"(进程已没,拿不到崩溃信号);fail-closed 靠"settle 未被调用"成立。
 }
 // Termination 只装【异常】终止原因(Completed 是 RunStatus,不重复);Step 耗尽即 StepExhausted(不再 BudgetExhausted(Step) 重复)。
 pub enum Termination { StepExhausted, ApprovalDenied, Unrecoverable(String) }
@@ -267,7 +273,10 @@ pub trait Interpreter {
 }
 
 // 三验证器(validate() 不能既看图又看运行态又看权限 → 拆三个职责)
-pub trait GraphValidator           { fn validate_structure(&self, g: &ExecGraph) -> Result<(), GraphError>; }       // 无环/无悬空/Semantic必Pure/审批覆盖
+pub trait GraphValidator           { fn validate_structure(&self, g: &ExecGraph) -> Result<(), GraphError>; }
+// validate_structure 校验:无环 / 无悬空 InputBinding / Semantic∧!Pure 拒 /
+//   criticality↔依赖一致性:Required 节点经 InputBinding 可达的所有上游必须也是 Required
+//   (否则 Optional 上游被审批否决→局部 Block,而 Required 下游永远等不到输入→死结)。
 pub trait GraphTransitionValidator { fn validate_transition(&self, cur: &RunSnapshot, cand: &ExecGraph) -> Result<(), TransitionError>; } // 不改Done/不删Committed/不复活Blocked/base一致
 pub trait PolicyValidator          { fn validate_authority_delta(&self, cur: &AuthorityEnvelope, cand: &ExecGraph) -> Result<(), PolicyError>; } // 不扩权/不扩预算/不废审批回执
 
@@ -369,7 +378,8 @@ PolicyEnforcer=`evaluate_invocation`+`effective_tools`;SubAgent=`DelegationGrant
 | 场景 | 必须结果 |
 |---|---|
 | 写库成功后网络超时 | `EffectState=Unknown`,不自动重试 |
-| 同一幂等键重复提交 | 副作用只发生一次 |
+| 重试携带幂等键(脊柱侧,SP-A 可测) | 重试复用同一 `idempotency_key` |
+| 工具尊重幂等键(外部侧,集成/契约测试) | 副作用只发生一次(依赖工具支持,非脊柱单独保证) |
 | 审批后参数被改 | 审批失效,重申 |
 | 审批过期 | 不执行 |
 | 技术重试(attempt+1,世代不变) | 复用审批,不重弹卡片 |
@@ -407,3 +417,17 @@ PolicyEnforcer=`evaluate_invocation`+`effective_tools`;SubAgent=`DelegationGrant
 **理由**:控制流升为类型化 DAG → graph-as-trace(计划即 trace 骨架);三类节点 + kind 编译期固定 → model-proposes/kernel-decides 成类型保证;EffectState/回执 → 从"可重放计算编排"到"安全副作用编排"(碰真钱的坎);执行并行/决策串行 + commit_seq → 可重放;审批绑具体调用 + 多方取严 → 第三方学件不可绕过。
 
 **范围外(后续 SP)**:SP-B IntentParser、SP-C CapabilityResolver+ParameterBinder、SP-D ResultNormalizer、画布/运行监控 UI、SP1 T12b skill 检索接线、§8 推迟项。
+
+---
+
+## §10 引用类型清单(实现者对照,省得满仓库找)
+
+本 spec 引用但未在 §2 定义的类型,按来源分:
+
+| 来源 | 类型 |
+|---|---|
+| **SP1 既有(crates/agent-runtime)** | `CapabilityAxis`、`CapabilityCatalog`、`CapabilityGrant`、`RiskLevel`、`SkillManifest`(+本 spec 加 `steps`)、`ToolAdapter`/`DiscoveredTool`、`KernelController`、`BudgetLedger`(本 spec 扩 `consume`) |
+| **autonomy 既有** | `TaskPlan`(适配复用,先一致性测试)、`DelegationGrant`、`ApprovalCard`、`evaluate_invocation` |
+| **本 spec 待定义(SP-A 实现期落具体结构)** | `Provenance`、`StepEvidence`、`ExecutionError`、`ResolvedTool`(+ `supports_status_query`)、`CompileError`/`GraphError`/`TransitionError`/`PolicyError`/`ReplanError`、`RunSnapshot`、`AuthorityEnvelope`、`RunRequest`、`ExternalEvent`、`DecisionKind`、`DecisionPhase`、`ExecEvent`、`TaskSpec`、`BudgetExhausted` |
+
+`Provenance`(SP-A 待定义)初版至少含:`source_kind`(Tool/Model/SubAgent/User)、`source_id`、`produced_at`、`content_hash`,供 taint 合并与审计溯源。

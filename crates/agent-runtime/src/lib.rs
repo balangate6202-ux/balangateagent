@@ -21,6 +21,8 @@ pub mod agent;
 pub mod embedding;
 pub mod tool_adapter;
 pub mod catalog;
+pub mod search_tools;
+pub use search_tools::search_tools;
 pub mod checkpoint;
 pub mod component;
 pub mod composite;

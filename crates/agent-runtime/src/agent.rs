@@ -228,6 +228,16 @@ impl<M: Model, E: ToolExecutor> AgentSession<M, E> {
         self.streaming = streaming;
     }
 
+    /// Kernel-side exposure gate (SP1): restrict the advertised + dispatchable tools to
+    /// `allowed`. Recomputes the advertised tool schema via `schema_for`; tools outside the
+    /// set are denied at dispatch even though they remain registered (same mechanism as a
+    /// skill's grants). Pass an already capability-filtered set (e.g. from `effective_tools`);
+    /// include the plan-control tools if Plan Mode may be used.
+    pub fn set_allowed_tools(&mut self, allowed: Vec<String>) {
+        self.tools = self.registry.schema_for(&allowed);
+        self.allowed_tools = Some(allowed);
+    }
+
     /// Attach a sink for streamed assistant tokens (the IPC server forwards them to a
     /// client as `ServerEvent::Token`). Without one, tokens are silently dropped.
     pub fn set_token_sink(&mut self, sink: TokenSink) {

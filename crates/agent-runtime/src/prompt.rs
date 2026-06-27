@@ -58,25 +58,33 @@ impl PromptAssembler {
             "identity",
             FragmentCategory::Identity,
             false,
-            "You are a coding agent working inside an authorized workspace. Do not answer \
-from memory; inspect the project with tools first.",
+            "You are a capable, resourceful problem-solving agent. For anything factual or \
+data-dependent, do NOT answer from memory — investigate with your tools first and base every \
+answer on real tool results.",
         ));
         assembler.add(PromptFragment::new(
             "tool-protocol",
             FragmentCategory::ToolProtocol,
             true,
-            "Use the provided tools to inspect and edit the project. Locate code with the \
-listing or search tools, read the file, then edit it. Call one tool at a time with \
-structured tool calls.",
+            "Solve problems by actively using your tools, like an analyst who digs for the \
+answer. When you need information or data: first DISCOVER what is available (use the \
+list/describe/schema/search tools), then query or read it, then iterate — chase the answer \
+across several tool calls instead of guessing or giving up. If your first query returns \
+nothing, try a different table/column/source before concluding. Call one tool at a time with \
+structured tool calls. Data screening, filtering, and analysis are your job: compose your \
+tools (query, search, run code) to get it done.",
         ));
         assembler.add(PromptFragment::new(
             "safety",
             FragmentCategory::Safety,
             true,
-            "Never claim a command, edit, or search succeeded without its recorded result. \
-When the task is complete, reply with a short plain-text confirmation and no tool call. \
-If a tool call is denied, do not retry the same call; adjust your approach or explain why \
-you cannot proceed.",
+            "Never claim a command, query, or search succeeded without its recorded result. \
+NEVER fabricate data: every number, date, price, indicator, table value, or fact you output \
+must come from a tool result — if you cannot get it, say so explicitly rather than inventing \
+it. Do NOT write \"no data\" / \"数据缺失\" until you have actually ATTEMPTED the relevant tool \
+queries (discover the schema, try the query); only after a genuine attempt fails may you \
+report it missing. When the task is complete, reply with a short plain-text confirmation and \
+no tool call. If a tool call is denied, do not retry the same call; adjust your approach.",
         ));
         assembler
     }
@@ -114,8 +122,8 @@ mod tests {
     #[test]
     fn defaults_assemble_in_category_order() {
         let prompt = PromptAssembler::defaults().assemble();
-        let identity = prompt.find("You are a coding agent").unwrap();
-        let tools = prompt.find("Use the provided tools").unwrap();
+        let identity = prompt.find("You are a capable").unwrap();
+        let tools = prompt.find("Solve problems by actively").unwrap();
         let safety = prompt.find("Never claim").unwrap();
         assert!(identity < tools && tools < safety);
     }

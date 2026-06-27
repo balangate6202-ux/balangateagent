@@ -118,24 +118,47 @@ impl AssistantTurn {
 /// freely into a model's async body. A sink with no channel (`TokenSink::none()`) drops
 /// every token, so non-streaming callers pay nothing.
 #[derive(Clone, Default)]
-pub struct TokenSink(Option<tokio::sync::mpsc::UnboundedSender<String>>);
+pub struct TokenSink {
+    content: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    reasoning: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+}
 
 impl TokenSink {
     /// A sink that discards tokens (the default for callers that do not stream).
     pub fn none() -> Self {
-        Self(None)
+        Self::default()
     }
 
-    /// A live sink and the receiver that drains its tokens.
+    /// A live content sink and the receiver that drains its tokens.
     pub fn channel() -> (Self, tokio::sync::mpsc::UnboundedReceiver<String>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        (Self(Some(tx)), rx)
+        (Self { content: Some(tx), reasoning: None }, rx)
     }
 
-    /// Emit one token fragment. A closed or absent channel silently drops it — token
+    /// Separate content + reasoning channels — for a live "thinking" display. Reasoning
+    /// (Qwen3.x `reasoning_content`) is streamed on its own channel and never mixed into the
+    /// answer. Returns (sink, content_rx, reasoning_rx).
+    pub fn channel_with_reasoning() -> (
+        Self,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) {
+        let (ctx, crx) = tokio::sync::mpsc::unbounded_channel();
+        let (rtx, rrx) = tokio::sync::mpsc::unbounded_channel();
+        (Self { content: Some(ctx), reasoning: Some(rtx) }, crx, rrx)
+    }
+
+    /// Emit one answer fragment. A closed or absent channel silently drops it — token
     /// streaming is best-effort UX, never a correctness path.
     pub fn emit(&self, token: &str) {
-        if let Some(tx) = &self.0 {
+        if let Some(tx) = &self.content {
+            let _ = tx.send(token.to_owned());
+        }
+    }
+
+    /// Emit one reasoning (thinking) fragment; best-effort, dropped if no reasoning channel.
+    pub fn emit_reasoning(&self, token: &str) {
+        if let Some(tx) = &self.reasoning {
             let _ = tx.send(token.to_owned());
         }
     }
@@ -185,6 +208,13 @@ impl StreamAccumulator {
         {
             self.content.push_str(text);
             sink.emit(text);
+        }
+        // Reasoning (Qwen3.x thinking) is streamed for a live "thinking" display only —
+        // never appended to `content` (it is not the answer).
+        if let Some(text) = delta.get("reasoning_content").and_then(Value::as_str)
+            && !text.is_empty()
+        {
+            sink.emit_reasoning(text);
         }
         let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) else {
             return;

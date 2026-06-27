@@ -79,6 +79,24 @@ impl LocalModelServer {
             path.push(';');
             path.push_str(&existing);
         }
+        // Defend against orphaned llama-server from a previous crashed / force-killed run:
+        // `kill_on_drop` only covers a clean Drop, not a force-kill or crash, so model servers
+        // would otherwise accumulate (each holds GBs of RAM/VRAM → machine stalls on launch).
+        // Kill any stray instance before spawning so there is never more than one. The app owns
+        // its own llama-server (design: isolated from LM Studio, which is not a llama-server).
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            let _ = std::process::Command::new("taskkill")
+                .args(["/F", "/IM", "llama-server.exe", "/T"])
+                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                .output();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = std::process::Command::new("pkill").args(["-f", "llama-server"]).output();
+        }
+
         let mut command = Command::new(&config.server_bin);
         command
             .current_dir(workdir)

@@ -1,307 +1,324 @@
-# AgentInterpreter 脊柱(SP-A)设计
+# AgentInterpreter 脊柱(SP-A)设计 — v3(单一权威协议)
 
-**状态:** 设计评审中
+**状态:** 设计评审中(协议待冻结:consolidation + 协议补全完成、故障注入测试通过后冻结)
 **日期:** 2026-06-27
-**分解:** 本 spec 是 AgentInterpreter 运行时的 **SP-A(脊柱)**。SP-B(IntentParser:NL→TaskSpec)、SP-C(CapabilityResolver+ParameterBinder)、SP-D(ResultNormalizer)各自立 spec,插进脊柱的"步骤前/步骤内/步骤后"。
+**分解:** AgentInterpreter 运行时的 **SP-A(脊柱)**;SP-B(IntentParser)/SP-C(CapabilityResolver+ParameterBinder)/SP-D(ResultNormalizer)各自立 spec。
 
-**目标(一句话):** 把 Skill 从"高级 Prompt"升级为**可编译、可执行、可审计、可重放的程序**——Skill 编译成类型化 ExecGraph(DAG),由解释器按节点类型确定性执行,LLM 只在语义节点填内容、不能改图的结构与权限。
+**目标:** 把 Skill 从"高级 Prompt"升级为**可编译、可执行、可审计、可重放、副作用安全**的程序。控制流是一等数据对象(ExecGraph,类型化 DAG),解释器按节点类型确定性执行;LLM 只在语义节点填内容,**不能改图结构与权限**;**有副作用的动作只能在确认副作用状态后才决定重试/补偿**(碰真钱的硬边界)。
 
-**架构(2-3 句):** 两层——`interpreter-protocol`(纯契约:节点类型、ExecGraph、5 个 trait)与 `interpreter-runtime`(实现:复用 `autonomy.TaskPlan` 的依赖/执行/checkpoint/恢复 + 类型化 NodeExecutor + SkillCompiler)。控制流是一等数据对象(ExecGraph),既是计划也是 trace 骨架(graph-as-trace)。**执行并行、决策串行**,seq 按拓扑序分配 → 可重放。
+**架构:** 两层——`interpreter-protocol`(纯契约,本文 §2 = **唯一权威定义**)与 `interpreter-runtime`(实现,复用 `autonomy.TaskPlan` 的依赖/checkpoint,适配层接入)。**执行并行、决策串行**;`commit_seq` 为权威事件序;重放分 `TraceReplay`(注入记录结果,严格)与 `ReExecution`(冻版本,尽力复现)。
 
-**Tech Stack:** Rust(`agent-runtime`),复用 `agent-core` 门控、`autonomy` 运行时、`DelegationGrant`、`ApprovalCard`、SP1 的 `CapabilityCatalog`/`effective_tools`/工具索引。
+> **v3 变更**:消除 v2 的"§2 旧定义 + §9 修正"双重权威 —— §2 现为唯一权威,§9 降为设计理由+分期。补全副作用恢复动作、幂等调用身份、审批按调用世代复用、验证器三拆、语义节点强制无副作用、taint 枚举、资源锁模板、SubAgent 崩溃 fail-closed。
 
 ---
 
 ## §0 范围
 
-**SP-A 内**:`interpreter-protocol` 层(类型 + 5 trait)+ `interpreter-runtime` 层(SkillCompiler、类型化 NodeExecutor 四类分派、Evaluator、RecoveryManager、Interpreter 主循环、并发/确定性)+ Skill 加 `steps`。
+**SP-A 内**:`interpreter-protocol`(§2 全部类型+trait+3 验证器)+ `interpreter-runtime`(SkillCompiler、类型化 NodeExecutor 四类分派、Evaluator、RecoveryManager、Interpreter start/resume/cancel、并发/确定性、SQLite 单事务 checkpoint)+ Skill 加 `steps`。
 
-**不在 SP-A**:SP-B IntentParser、SP-C CapabilityResolver/ParameterBinder 的完整实现(脊柱只调用其 trait,minimal 实现先占位)、SP-D ResultNormalizer 完整实现、画布 UI(只保证 ExecGraph↔WorkflowGraph 可投影)。
+**不在 SP-A**:SP-B/C/D 完整实现(脊柱只调 trait,minimal 占位)、画布 UI、生产级持久化(见 §8 分期)。
 
-**红线(贯穿)**:节点类型编译期固定、运行时 LLM 不可改;`ExecNode.capability` 是**请求非授权**(授权在分派时裁决);重放可信。
+**红线**:节点 kind 编译期固定、运行时 LLM 不可改;`capability` 请求非授权;有副作用动作按 `EffectState` 决定重试;审批不可被第三方 Skill 绕过;重放诚实(控制流确定 / 外部结果仅记录注入时严格)。
 
 ---
 
 ## §1 两层结构与主循环
 
-**Layer 1 `interpreter-protocol`(纯契约,无模型/无具体底座)** —— 节点类型、ExecGraph、`NodeOutcome`/`Verdict`/`RecoveryAction`/`Termination`、5 个 trait(`SkillCompiler`/`NodeExecutor`/`Evaluator`/`RecoveryManager`/`Interpreter`)。三条边界(NL↔结构化、抽象能力↔具体工具、概率↔确定性)的载体。
+**Layer 1 `interpreter-protocol`(§2 唯一权威)**;**Layer 2 `interpreter-runtime`**:运行时**适配** `autonomy.TaskPlan` 的依赖图/节点状态/checkpoint(**不直接复用其语义**——先写一致性测试,别为复用旧码扭曲新协议);类型化 NodeExecutor 按 kind 分派;SkillCompiler:Skill.steps→ExecGraph;`workflow.WorkflowGraph` 作画布视图(编译期双向投影,运行时 replan 子图单向)。
 
-**Layer 2 `interpreter-runtime`(实现,最大化复用)** —— 运行时 = `autonomy.TaskPlan`(依赖/执行/证据/失败/checkpoint 已有);类型化 `NodeExecutor` 按 kind 分派(确定性→工具、语义→schema-LLM、子Agent→DelegationGrant);`SkillCompiler` 把 Skill.steps→ExecGraph;`WorkflowGraph` 作画布视图(编译期 ExecGraph 双向可投影,运行时 replan 子图单向投影、标"运行时生成")。
-
-**主循环:**
+**主循环终止条件(取代旧"任一预算归零即终止"):**
 ```
-TaskSpec → SkillCompiler.compile(Skill) → ExecGraph → validate()
-loop:
-  取 runnable 节点(deps 满足 ∧ 非 Suspended,受 max_concurrent)→ 【并行】execute
-  回到【串行点】按拓扑序处理每个完成:evaluate(分类) → 
-    Pass        → 置 Done,输出可用
-    NeedsRecovery(class) → RecoveryManager 取动作(扣对应预算)
-    Block       → 下游 Blocked(审批否决)
-    Terminate   → 收束
-  Suspended(等审批)节点不阻塞调度,人类响应按 token 唤醒
-  全 Done ∨ 任一预算归零 ∨ 不可恢复 → 终止
-每个决策在串行点 append 一个 Decision trace 事件(seq 按拓扑序)。
+start(RunRequest) → SkillCompiler.compile → ExecGraph → GraphValidator.validate_structure
+loop（执行并行，决策串行）:
+  调度 runnable(deps 满足 ∧ 非 Suspended ∧ 资源锁可得 ∧ 受 ConcurrencyLimits)→【并行】execute → ExecutionReceipt
+  【串行提交点】按 commit_seq 处理每个回执(同一 SQLite 事务:改状态+扣预算+写 trace):
+    Evaluator.evaluate → Pass:Done,输出可用
+                       → NeedsRecovery(class):RecoveryManager.recover(ctx,ledger) 取动作
+                       → Block:下游 Blocked   → Terminate
+  终止判定:
+    所有【必需】节点 Done                          → Completed
+    无 runnable 且存在 Suspended(等审批)         → WaitingForApproval{tokens}(Host 持久化,不空转)
+    某类恢复动作所需预算不足 → 尝试下一恢复路径;无可用路径 → Terminate
+    Step 预算耗尽                                  → StepExhausted(全局)
+    必需节点不可恢复                                → Failed
+resume(run_id, ExternalEvent) / cancel(run_id) 由 Host 在审批响应/取消时调用。
 ```
 
 ---
 
-## §2 数据模型与协议 trait(权威定义,后文只引用不重复)
+## §2 协议(唯一权威定义,实现以本节为准)
+
+### 2.1 图与节点
 
 ```rust
-// ---- 节点 ----
-/// 编译期由 SkillCompiler 固定;LLM 只填内容,运行时永不可改 kind。
 pub enum NodeKind { Deterministic, Semantic, SubAgent }
 
-/// 节点上的人工审批【前置门】(不是 NodeKind)。否决 = 控制流事件(下游 Block),非数据。
-pub struct ApprovalPolicy { pub reason: String, pub min_risk: RiskLevel }
+/// 副作用等级 —— 驱动审批/恢复/并发/语义节点约束。
+pub enum SideEffectClass { Pure, ReadOnly, Reversible, Irreversible }
+
+pub enum AccessMode { SharedRead, ExclusiveWrite }
+/// 资源锁【模板】:很多锁键(account:600519.SH / file:X)只有参数绑定后才知道 →
+/// 由 Runtime 解析,不信任 Skill 直接写最终锁键。
+pub struct ResourceClaimTemplate { pub namespace: String, pub key_from_param: Option<String>, pub access: AccessMode }
+pub struct ResolvedResourceClaim { pub key: String, pub access: AccessMode } // 参数绑定后由 Runtime 生成
+
+pub enum ApprovalMode { Never, OncePerInvocation, OncePerNode, Always }
+pub struct ApprovalPolicy { pub reason: String, pub mode: ApprovalMode, pub min_risk: RiskLevel, pub ttl: Duration }
+
+pub struct InputBinding {
+    pub from_node: String,
+    pub json_pointer: String,   // RFC 6901,不留实现自由发挥
+    pub as_param: String,
+    pub required: bool,
+    pub default: Option<serde_json::Value>,
+}
 
 pub struct ExecNode {
     pub id: String,
     pub kind: NodeKind,
-    /// 【请求】的粗能力轴 — NOT a grant。授权在 NodeExecutor 分派时经 resolve→门控→六项交集裁决,
-    /// 绝不在编译期(第三方 Skill 作者无法自我授权)。
+    /// 【请求】粗能力轴 — NOT a grant;授权在 NodeExecutor 分派时裁决(第三方 Skill 无法自授)。
     pub capability: Vec<CapabilityAxis>,
-    /// 抽象能力 id(如 "financials.point_in_time"),分派时由 CapabilityResolver 绑到具体工具。
-    pub capability_ref: Option<String>,
-    /// 仅 Semantic:那一次 LLM 输出必须满足的 JSON schema。
-    pub output_schema: Option<serde_json::Value>,
-    /// 高危节点的前置审批门;None = 无需审批。
-    pub requires_approval: Option<ApprovalPolicy>,
-    /// 数据依赖(上游输出→本节点入参),同时定义 DAG 边。
+    pub capability_ref: Option<String>,        // 抽象能力 id → 分派时 CapabilityResolver 绑具体工具
     pub inputs: Vec<InputBinding>,
+    pub output_schema: serde_json::Value,      // 所有 kind 都要(确定性/子Agent 输出也要稳定契约)
+    pub side_effect: SideEffectClass,
+    pub resource_claims: Vec<ResourceClaimTemplate>,
+    pub timeout: Duration,
+    pub criticality: NodeCriticality,          // Required | Optional(决定否决=局部 Block 还是任务降级)
+    pub requires_approval: Option<ApprovalPolicy>,  // Skill 作者声明;不是唯一审批来源(见 2.4)
 }
-pub struct InputBinding { pub from_node: String, pub path: String, pub as_param: String }
+pub enum NodeCriticality { Required, Optional }
 
-pub struct ExecGraph { pub nodes: Vec<ExecNode> }
-impl ExecGraph {
-    /// 编译期 + replan 子图接入前都必须调:无环、无悬空依赖(from_node 存在)、
-    /// 审批门覆盖的高危节点其 capability 确实达 min_risk。不合法的图进不了 interpreter。
-    pub fn validate(&self) -> Result<(), GraphError>;
-}
+pub struct ExecGraph { pub graph_id: String, pub revision: u32, pub skill_id: String, pub skill_checksum: String, pub nodes: Vec<ExecNode> }
 pub enum NodeState { Pending, Running, Suspended, Done, Failed, Blocked }
+```
 
-// ---- 结果与判定 ----
-pub enum ErrorClass { Transient, Permanent }
-pub enum NodeOutcome {
-    Success(serde_json::Value),
-    SchemaViolation { detail: String },   // 语义节点契约违约(第五类失败)
-    ToolError(ErrorClass),
-    CapabilityMissing,
-    Denied,                               // 审批否决 → 下游 Block
-    AwaitingApproval { token: String },   // 审批挂起(非阻塞;节点置 Suspended)
-}
-/// Evaluator 只【分类】,无预算副作用。
-pub enum FailureClass { SchemaViolation(String), ToolError(ErrorClass), CapabilityMissing, GraphInvalid }
-pub enum Verdict { Pass(StepEvidence), NeedsRecovery(FailureClass), Block, Terminate(Termination) }
-/// RecoveryManager 定动作 + 扣预算(唯一预算所有者)。
-pub enum RecoveryAction {
-    RetrySameNode { delay: Duration },  // 瞬时错退避;Semantic schema 错 delay=0 + 回灌 last_error
-    ResolveAlternative,                 // 已召回集换实现(免费)
-    Reretrieve,                         // 回检索器召回新候选(扣 retrieval)
-    ReplanSubgraph { from: String },    // 扣 replan;barrier 排空在飞;新子图 validate() 后接入
-    Terminate(Termination),
-}
-pub enum Termination { Completed, BudgetExhausted(&'static str), StepExhausted, ApprovalDenied, Unrecoverable(String) }
+### 2.2 数据封装(taint / provenance)
 
-// ---- 预算(唯一权威定义)----
-pub struct BudgetLedger { pub step: u32, pub retrieval: u32, pub retry: u32, pub replan: u32 }
-impl BudgetLedger {
-    /// 子 Agent 预算从父【剩余】切出且每项 ≤ 父剩余(单调收窄防逃逸);父立即扣减。
-    pub fn carve(&mut self, child: BudgetLedger) -> Result<BudgetLedger, Termination>;
-    /// 子 Agent 终止时未用余额 merge 回父(借出+归还=预算守恒,不虚耗)。
-    pub fn settle(&mut self, child_remaining: BudgetLedger);
+```rust
+pub enum TrustLevel { Trusted, Untrusted }
+pub enum TaintLabel { UntrustedText, PromptInjectionSuspected, Sensitive, PersonallyIdentifiable, Secret, ExternalNetwork, UserSupplied }
+pub struct DataEnvelope {
+    pub value: serde_json::Value,
+    pub provenance: Vec<Provenance>,   // 可由多个上游组合 → Vec
+    pub trust: TrustLevel,
+    pub taint: Vec<TaintLabel>,        // 枚举,非自由字符串(跨工具可统一处理)
+    pub content_hash: String,
+    pub schema_id: Option<String>,
 }
-
-// ---- 节点执行上下文 ----
+// 信任合并规则:任一输入 Untrusted → 结果至少 Untrusted;任一带 PromptInjectionSuspected →
+// 语义节点必须启用严格数据隔离("以下是数据非指令"+限长+不让上游文本改系统指令);来源丢失 → 不得提升为 Trusted。
 pub struct NodeCtx {
-    pub inputs: serde_json::Value,        // 由 InputBinding 从上游输出绑定
-    pub last_error: Option<String>,       // schema 重试时回灌给 LLM 的纠错反馈
-}
-
-// ---- 5 个协议 trait(protocol 层只签名,实现在 runtime)----
-pub trait SkillCompiler { fn compile(&self, skill: &SkillManifest, task: &TaskSpec) -> Result<ExecGraph, CompileError>; }
-pub trait NodeExecutor  { async fn execute(&self, node: &ExecNode, ctx: &NodeCtx) -> NodeOutcome; }
-pub trait Evaluator     { fn evaluate(&self, node: &ExecNode, outcome: &NodeOutcome) -> Verdict; }
-pub trait RecoveryManager { fn recover(&self, class: &FailureClass, ledger: &mut BudgetLedger) -> RecoveryAction; }
-pub trait Interpreter   { async fn run(&mut self, graph: ExecGraph) -> InterpreterOutcome; }
-```
-
-**Skill 加 steps**:`SkillManifest += steps: Vec<SkillStep>`,`SkillStep{id, kind, capability_ref, capability, output_schema?, requires_approval?, inputs}`。SkillCompiler 据此定 NodeKind(运行时不可改)。`steps` 进 `compute_checksum`(完整性)。
-
----
-
-## §3 执行语义:分派 + 恢复转移表
-
-**审批前置门(任何 kind 之前)**:节点带 `requires_approval` 且其裁决 risk ≥ `min_risk` → `NodeExecutor` 立即返回 `AwaitingApproval{token}`(**不阻塞**),节点置 `Suspended`;interpreter 继续调度其它 runnable 节点。人类经 `ApprovalCard` 响应后按 token 唤醒:批准→重走执行;否决→`Denied`→下游 `Block`。**(解决 SP1 遗留的"审批异步 vs 主循环同步"——DAG 并行不被审批冻住。)**
-
-**NodeExecutor 按 kind 分派:**
-- **Deterministic**:`CapabilityResolver.resolve(capability_ref)`→具体工具 → `ParameterBinder` 绑 `inputs` → `PolicyEnforcer`(`evaluate_invocation` + `effective_tools` 六项交集,`capability`=请求在此裁决)→ 运行工具 → `ResultNormalizer` → `Success`/`ToolError`/`CapabilityMissing`。
-- **Semantic**:组 prompt(若重试,注入 `ctx.last_error`)→ **恰好一次** schema 约束 LLM → 校验 `output_schema` → `Success` 或 `SchemaViolation{detail}`。
-- **SubAgent**:`父.carve(子预算)` → 以 `DelegationGrant`(预算/权限/TTL 收窄)跑受限子 Agent → 终止时 `父.settle(子剩余)` → `Success`/`Terminate`。
-
-**Evaluator(分类)→ RecoveryManager(动作+预算)转移表:**
-| FailureClass | 动作链(RecoveryManager) |
-|---|---|
-| `SchemaViolation(detail)` | `RetrySameNode{delay:0}` + 回灌 `last_error=detail` ×`retry` → Terminate |
-| `ToolError(Transient)` | **仅当回执 `EffectState=None` 才** `RetrySameNode{delay:指数退避}` ×`retry`;`Committed`→禁重试(继续/补偿);`Unknown`→禁自动重试(查状态/审批/终止)。见 §5。 |
-| `ToolError(Permanent)` | `ResolveAlternative`(免费)→ 无果 `Reretrieve`(扣 `retrieval`)→ Terminate |
-| `CapabilityMissing` | `ResolveAlternative` → `Reretrieve`(扣 `retrieval`)→ `Terminate(Unrecoverable("capability"))` |
-| `GraphInvalid` | `ReplanSubgraph{from}`(扣 `replan`,barrier+validate)→ Terminate |
-
-终止原因(`Termination`)与每次预算扣减都进 Decision trace(§4)。
-
----
-
-## §4 并发与确定性(可重放性根基)
-
-**总纲:执行并行,决策串行。** `NodeExecutor::execute()` 可并行(纯执行、无共享可变状态);**evaluate → recover → 扣预算 → 改图状态 → append Decision** 全在主循环**单一串行点**。预算账本永不并发扣减。
-
-**① seq 按拓扑序分配(可重放最后一道缝,写死):** 多个并行节点完成回到串行点的**到达顺序是非确定的**(LLM/子进程抖动)。因此 `Decision.seq` 的分配**依据节点的 DAG 拓扑序(并列以 node id 字典序断)、与到达时序无关**。**记录**模式按拓扑序分配 seq;**重放**模式按 trace 里的 seq **单线程**重跑、不并行。→ 同一 trace 重跑结果一致。
-
-**② replan = barrier,只等 Running 不等 Suspended:** `ReplanSubgraph` 时停止调度新节点,**让 Running 节点跑完(到 Done/Failed,绝不强杀)**;**Suspended(等审批)节点视为已落地的非活动态,barrier 不等它们**——在新子图内则随替换作废(token 失效),在子图外则保持挂起。(不写清则 replan 被待审批节点冻住,重新引入审批冻图。)排空后:新子图 `validate()` → 合法才接入,不合法当 replan 失败(扣 `replan`/Terminate)。
-
-**③ trace 两类事件:**
-```rust
-pub enum TraceEvent {
-    Decision { seq: u64, kind: DecisionKind },        // 串行、按拓扑序定序、参与重放
-    Execution { node: String, at: DateTime<Utc>, ev: ExecEvent }, // 并行、墙钟时间戳、仅记录不参与重放
+    pub inputs: DataEnvelope,                 // 不再裸 JSON
+    pub last_error: Option<String>,           // schema 重试时回灌 LLM 的纠错
+    pub approval: Option<ApprovalReceipt>,    // 已批准的具体调用回执(见 2.4)
 }
 ```
-墙钟用**可序列化** `DateTime<Utc>`(不用 `Instant`——单调时钟不可序列化、跨重启无意义;trace 要持久化 + 喂 SP2 审计链)。**重放只依赖 Decision 的 seq 顺序**。
 
-**④ 并发上限(正确性,非性能):** `ConcurrencyLimits{ semantic, deterministic, subagent }`。单 llama-server → `semantic` 默认 **1-2**;`deterministic` ≈ 核数;`subagent` 低(1-2)。runnable 超限排队。
-
-**⑤ SubAgent 预算守恒:** `carve`(借出,每项 ≤ 父剩余,单调收窄防递归逃逸)+ `settle`(子终止归还未用余额)= 借出+归还,父预算不虚耗。
-
----
-
-## §5 与现有件的接合(全复用,不重造)
-
-| 协议组件 | 复用 |
-|---|---|
-| ExecutionRuntime(依赖/执行/证据/失败/checkpoint) | `autonomy.TaskPlan` + `StepRunner`(类型化 NodeExecutor 即新的 StepRunner 实现) |
-| PolicyEnforcer | `agent_core::evaluate_invocation` + SP1 `effective_tools` 六项交集(`capability` 请求在分派裁决) |
-| SubAgent | `DelegationGrant`(delegation pack)+ `BudgetLedger.carve/settle` |
-| Approval | 现有 `ApprovalCard` + approve/deny 命令(token 唤醒 Suspended 节点) |
-| CapabilityResolver(`capability_ref`→具体工具) | SP1 `CapabilityCatalog.resolve` + 工具索引(SP-C 完整实现;脊柱先 minimal:catalog 直查) |
-| ExecGraph 画布视图 | `workflow.WorkflowGraph`(编译期双向投影;replan 子图单向、标"运行时生成") |
-| trace | Decision/Execution 事件落盘,作为 SP2 审计链原料 |
-
-SP-B/SP-C/SP-D 未完成期间:IntentParser 先用直通(message 当 TaskSpec)、CapabilityResolver 先 catalog 直查、ResultNormalizer 先恒等(原样返回)——都只占 trait 位,后续替换不动脊柱。
-
----
-
-## §6 不变量(实现必须保持,评审逐条核对)
-
-1. **节点类型编译期固定**:LLM 只填语义节点内容/确定性节点参数,运行时**不能改 kind**;RecoveryManager 重规划产出的子图也必须是合法 ExecGraph,改不了节点种类(`validate()` 把关)。
-2. **capability = 请求非授权**:`ExecNode.capability` 是请求;授权只在 NodeExecutor 分派时经门控+六项交集裁决(描述层不侵入安全层)。
-3. **审批是控制流**:否决 → 下游 Block(非数据);审批非阻塞(Suspended),不冻 DAG 并行。
-4. **可重放(收窄,见 §5)**:**控制流**可确定性重放;**外部结果仅在记录并注入(TraceReplay)时严格重放**,重新调用(ReExecution)只是冻版本尽力复现。权威事件序是 `commit_seq`(串行提交点递增),不声称重跑 seq 必然相同。
-5. **决策串行**:扣预算/改状态/append Decision 单点串行,执行才并行 → 无竞态。
-6. **预算 consume-time 局部检查(见 §5)**:`consume(kind,amount)` 在**真要执行某动作时**检查;某类预算耗尽**只禁该类动作**(转下一恢复路径),**不杀全图**;唯 `step` 归零 = 全局终止(总执行上限)。SubAgent carve 严格收窄(防逃逸)+ settle 归还(不虚耗)。终止由确定性条件触发,非模型自述。
-7. **副作用保护**:replan barrier 排空 Running 不强杀;已执行副作用节点不重跑。
-8. **全可审计**:节点状态变更/预算扣减/审批/恢复/终止原因都进 trace。
-
----
-
-## §7 测试策略
-
-- **ExecGraph::validate()**:环 / 悬空依赖 / 审批覆盖不达 min_risk → 拒绝;合法图通过。
-- **SkillCompiler**:Skill.steps → ExecGraph,NodeKind 正确固定;非法 steps 编译失败。
-- **NodeExecutor 四类分派**(ScriptedModel + 假工具):确定性→工具、语义→schema 校验(合规 Success / 不合规 SchemaViolation)、SubAgent→carve/settle、审批门→AwaitingApproval+Suspended。
-- **恢复转移表**逐类:SchemaViolation 回灌 last_error 重试、Transient 退避、Permanent→ResolveAlternative→Reretrieve、CapabilityMissing 链、GraphInvalid→ReplanSubgraph;各扣对应预算,归零→Terminate。
-- **并发确定性(核心)**:同一图两次记录跑,`Decision.seq` 序列一致(证拓扑序定序);重放按 seq 单线程复现同结果。
-- **审批非阻塞**:一个节点 Suspended 时,其它 runnable 节点继续推进(证不冻图);token 唤醒后恢复。
-- **replan barrier**:replan 时 Running 节点跑完不被强杀;Suspended 节点不阻塞 barrier;新子图过 validate()。
-- **预算守恒**:SubAgent carve 后父减、settle 后父增回未用;子不能 carve 超过父剩余。
-
----
-
-## §8 范围外(后续 SP)
-
-- **SP-B IntentParser**:NL → TaskSpec(结构化意图)+ 决定检索哪些 Skill。
-- **SP-C CapabilityResolver + ParameterBinder**:抽象能力→具体工具的完整选择(权限/覆盖/延迟/可靠性)+ 参数补全/转换。
-- **SP-D ResultNormalizer**:工具原始结果→可靠业务事实(如"净利润非正 → 现金流利润比 not_meaningful")。
-- **画布/运行监控 UI**:ExecGraph 可视化 + 运行态监控(消费 trace 事件)。
-- **SP1 T12b**:semantic skill 检索接线(本脊柱的 SkillCompiler 直接拿到 Skill;检索由 SP-B/T12b 提供)。
-
----
-
-## §9 副作用安全与执行回执(v2 协议增补 —— 评审采纳)
-
-本节修正 §1–§4/§6:从"可重放的计算编排"升级到"**安全的副作用编排**"(从 demo 到能碰真钱的系统那道坎;本 agent 要下单/写库,必须过)。下列为**第一版必做**的签名,改公共契约,先于实现冻结。
+### 2.3 执行、回执与幂等身份(副作用安全核心)
 
 ```rust
-// 1) 执行回执 + 副作用状态(P0-3)—— NodeExecutor 返回回执,不再裸返 NodeOutcome
 pub enum EffectState { None, Prepared, Committed, Unknown }
-pub struct ExecutionReceipt {
-    pub invocation_id: String,
-    pub tool_id: String,
-    pub tool_version: String,
-    pub attempt: u32,
-    pub idempotency_key: Option<String>,
-    pub effect_state: EffectState,
-    pub outcome: NodeOutcome,
-    pub provenance: Vec<Provenance>,
-}
-// 重试规则(改恢复表):None→可重试;Committed→禁重试(继续/补偿);Unknown→禁自动重试
-// (查状态/审批/补偿/终止);工具声明幂等键→可用原 idempotency_key 重试。
 
-// 2) RecoveryManager 上下文补全(P0-6)
+/// 逻辑调用身份 —— attempt【不进】身份(否则每次重试都成新副作用,失去幂等保护)。
+/// 技术重试 = 同一 InvocationIdentity;换工具/改参/改权限/图 revision 变 = 新世代(execution_generation+1)。
+pub struct InvocationIdentity { pub run_id: String, pub graph_revision: u32, pub node_id: String, pub execution_generation: u32 }
+// idempotency_key 由 InvocationIdentity 派生;纯读工具可选,Reversible/Irreversible 写操作强制有;
+// 首次执行前 Interpreter 生成并持久化;同一逻辑调用的网络重试复用原 key。
+
+pub struct ExecuteRequest {
+    pub run_id: String, pub graph_revision: u32, pub node: ExecNode, pub attempt: u32,
+    pub ctx: NodeCtx, pub approval: Option<ApprovalReceipt>, pub idempotency_key: Option<String>,
+}
+pub enum NodeOutcome {
+    Success(serde_json::Value), SchemaViolation { detail: String },
+    ToolError(ExecutionError), CapabilityMissing, Denied, AwaitingApproval { token: String },
+}
+pub struct ExecutionReceipt {
+    pub invocation_id: String, pub tool_id: String, pub tool_version: String, pub attempt: u32,
+    pub idempotency_key: Option<String>, pub effect_state: EffectState,
+    pub outcome: NodeOutcome, pub provenance: Vec<Provenance>,
+}
+```
+
+### 2.4 审批(绑定具体调用,可被复用,不可被绕过)
+
+```rust
+pub struct ApprovalSubject {
+    pub run_id: String, pub graph_revision: u32, pub node_id: String,
+    pub invocation_generation: u32,        // 绑世代而非 attempt → 同一逻辑调用的技术重试复用审批
+    pub resolved_tool_id: String, pub normalized_args_hash: String, pub idempotency_key_hash: Option<String>,
+    pub capability_grant_hash: String, pub policy_hash: String, pub expires_at: DateTime<Utc>,
+}
+pub struct ApprovalReceipt { pub subject: ApprovalSubject, pub approved_at: DateTime<Utc> }
+// 工具/参数/权限/策略/图revision/世代 任一变化或过期 → 原审批失效,重申。技术重试(attempt+1,世代不变)复用。
+// 审批【触发】= 多方取最严:effective = max(skill.requires_approval, system_policy, tenant/user_policy,
+//   tool_requirement, env_policy, side_effect 达系统强制审批级)。第三方 Skill 不填 requires_approval 也绕不过。
+```
+
+### 2.5 判定 / 恢复 / 预算 / 终止
+
+```rust
+pub enum FailureClass {
+    SchemaViolation(String), ToolError(ExecutionError), CapabilityMissing,
+    InsufficientEvidence(String), PreconditionFailed(String), PostconditionFailed(String), GraphInvalid(GraphError),
+}
+pub enum Verdict { Pass(StepEvidence), NeedsRecovery(FailureClass), Block, Terminate(Termination) }
+
+pub enum RecoveryAction {
+    RetrySameNode { delay: Duration, reuse_idempotency_key: bool },  // 仅 EffectState=None
+    QueryInvocationStatus { invocation_id: String },                 // Unknown → 先查真实副作用状态
+    CommitPrepared { invocation_id: String },                        // Prepared → 提交
+    RollbackPrepared { invocation_id: String },                      // Prepared → 回滚
+    Compensate { invocation_id: String, compensation_ref: String },  // Committed → 补偿(不能重试)
+    RequestHumanDecision { reason: String },                         // Unknown/高危 → 人工
+    ResolveAlternative, Reretrieve, ReplanSubgraph { from: String }, Terminate(Termination),
+}
 pub struct RecoveryContext<'a> {
     pub node: &'a ExecNode, pub attempt: u32, pub failure: &'a FailureClass,
-    pub receipt: Option<&'a ExecutionReceipt>,   // 副作用状态 —— 安全重试的前提
+    pub receipt: Option<&'a ExecutionReceipt>,    // 副作用状态 —— 安全重试前提
     pub alternatives: &'a [ResolvedTool], pub history: &'a [RecoveryAction],
-    pub is_required_output: bool,
+    pub graph_revision: u32, pub is_required_output: bool,
 }
-pub trait RecoveryManager { fn recover(&self, ctx: &RecoveryContext, ledger: &mut BudgetLedger) -> RecoveryAction; }
 
-// 3) 审批绑定具体调用(P0-4)—— 批准的是"用工具X发参数Y",非抽象节点
-pub struct ApprovalSubject {
-    pub node_id: String, pub attempt: u32, pub resolved_tool_id: String,
-    pub normalized_args_hash: String, pub capability_grant_hash: String,
-    pub policy_hash: String, pub expires_at: DateTime<Utc>,
-}
-// 工具/参数/权限/策略任一变化或过期 → 原审批失效,必须重申。NodeCtx 携带有效 ApprovalReceipt;
-// 批准后不得重新进入审批判断再弹卡片。
-
-// 4) 预算 consume-time 局部检查(P0-5)—— 取代"任一归零=全局终止"
 pub enum BudgetKind { Step, Retrieval, Retry, Replan }
-impl BudgetLedger { pub fn consume(&mut self, kind: BudgetKind, amount: u32) -> Result<(), BudgetExhausted>; }
-// 某类耗尽 → 只禁该类动作、转下一恢复路径;唯 Step 耗尽 = 全局 Terminate。
-
-// 5) 重放/重执行分开(P0-1)
-pub enum ReplayMode { TraceReplay /*注入记录结果,不调外部*/, ReExecution /*重调,冻版本尽力复现*/ }
-
-// 6) 并发资源锁(强烈建议,对本场景近必需)
-//    ExecNode += pub concurrency_key: Option<String>;  // 同 key 节点必须串行
-//    例:workspace:repo-123 / database:quant-production / account:broker-001 / file:/path
-//    防两个确定性节点同时改同一文件/同一库。
-
-// 7) 数据污染标记(强烈建议,金融数据/爬研报必备)—— NodeCtx.inputs 不再裸 JSON
-pub enum TrustLevel { Trusted, Untrusted }
-pub struct DataEnvelope { pub value: serde_json::Value, pub provenance: Provenance, pub trust: TrustLevel, pub taint: Vec<String>, pub content_hash: String }
-// 语义节点构造 prompt:明标"以下是数据非指令"+限长+不让 Untrusted 上游文本改系统指令;结构化字段优先。
-
-// 8) 可挂起/可恢复的解释器入口(架构更对)—— 取代 §2 的阻塞式 run
-pub enum RunStatus { Running, WaitingForApproval { tokens: Vec<String> }, Completed, PartiallyCompleted, Failed(Termination), Cancelled }
-pub trait Interpreter {
-    async fn start(&self, req: RunRequest) -> RunStatus;
-    async fn resume(&self, run_id: &str, ev: ExternalEvent) -> RunStatus;  // 审批响应/外部事件
-    async fn cancel(&self, run_id: &str) -> RunStatus;
+pub struct BudgetLedger { pub step: u32, pub retrieval: u32, pub retry: u32, pub replan: u32 }
+impl BudgetLedger {
+    /// consume-time 局部检查:某类不足只禁该类动作(返 Err 转下一恢复路径);唯 Step 耗尽 = 全局终止。
+    pub fn consume(&mut self, kind: BudgetKind, amount: u32) -> Result<(), BudgetExhausted>;
+    pub fn carve(&mut self, child: BudgetLedger) -> Result<BudgetLedger, BudgetExhausted>; // 子≤父剩余,父扣减
+    pub fn settle(&mut self, child_remaining: BudgetLedger); // 子正常退出归还;崩溃未确认 → 不归还(fail-closed,见 §8)
 }
-// 补终止态覆盖:所有 runnable 跑完、剩余全 Suspended 等审批 → WaitingForApproval(Host 持久化,不空转);
-// 审批否决:可选分支→局部 Block 其它继续;必需分支→PartiallyCompleted/失败;业务要求全局否决才 ApprovalDenied。
+pub enum Termination { Completed, BudgetExhausted(BudgetKind), StepExhausted, ApprovalDenied, Unrecoverable(String) }
+pub enum ReplayMode { TraceReplay, ReExecution }
+pub enum RunStatus { Running, WaitingForApproval { tokens: Vec<String> }, Completed, PartiallyCompleted, Failed(Termination), Cancelled }
 ```
 
-**澄清(替换 §6 不变量 1 的措辞)**:**已存在节点的 kind 不可变**;重规划**新增**节点的 kind 由受信任 SkillCompiler 生成并经 `validate()` 验证(不是 LLM 直接写进运行图)。`ReplanSubgraph{from}` 暂保留,但 `validate()` 须含这些约束:base 一致、无环、无悬空、不改 Done 节点、不删已提交副作用节点、不扩权、不扩预算、不复活 Blocked、不废审批回执。(完整 `GraphPatch` 数据结构推迟。)
+### 2.6 trait + 三验证器 + 并发/trace
 
-### 分期(防原型期陷入生产级持久化)
+```rust
+pub trait SkillCompiler { fn compile(&self, skill: &SkillManifest, task: &TaskSpec) -> Result<ExecGraph, CompileError>; }
+pub trait NodeExecutor  { async fn execute(&self, req: &ExecuteRequest) -> ExecutionReceipt; }  // resolve→bind→门控→按kind运行,产回执
+pub trait Evaluator     { fn evaluate(&self, node: &ExecNode, receipt: &ExecutionReceipt) -> Verdict; } // 判业务成功条件
+pub trait RecoveryManager { fn recover(&self, ctx: &RecoveryContext, ledger: &mut BudgetLedger) -> RecoveryAction; }
+pub trait Interpreter {
+    async fn start(&self, req: RunRequest) -> RunStatus;
+    async fn resume(&self, run_id: &str, ev: ExternalEvent) -> RunStatus;
+    async fn cancel(&self, run_id: &str) -> RunStatus;
+}
+
+// 三验证器(validate() 不能既看图又看运行态又看权限 → 拆三个职责)
+pub trait GraphValidator           { fn validate_structure(&self, g: &ExecGraph) -> Result<(), GraphError>; }       // 无环/无悬空/Semantic必Pure/审批覆盖
+pub trait GraphTransitionValidator { fn validate_transition(&self, cur: &RunSnapshot, cand: &ExecGraph) -> Result<(), TransitionError>; } // 不改Done/不删Committed/不复活Blocked/base一致
+pub trait PolicyValidator          { fn validate_authority_delta(&self, cur: &AuthorityEnvelope, cand: &ExecGraph) -> Result<(), PolicyError>; } // 不扩权/不扩预算/不废审批回执
+
+// 并发与可重放
+pub struct ConcurrencyLimits { pub semantic: usize, pub deterministic: usize, pub subagent: usize }
+pub struct LogicalOrder { pub graph_revision: u32, pub topo_rank: u32, pub node_id: String, pub attempt: u32, pub phase: DecisionPhase }
+pub enum TraceEvent {
+    Decision { commit_seq: u64, logical_order: LogicalOrder, kind: DecisionKind }, // commit_seq 权威序;logical_order 供比较/展示
+    Execution { node: String, at: DateTime<Utc>, ev: ExecEvent },                  // 并行、可序列化墙钟、仅记录
+}
+```
+
+**Skill 加 steps**:`SkillManifest += steps: Vec<SkillStep>`,`SkillStep{id, kind, capability_ref, capability, output_schema, side_effect, resource_claims, timeout, requires_approval?, inputs}`;进 `compute_checksum`。SkillCompiler 据此定 NodeKind(运行时不可改)。
+
+---
+
+## §3 执行语义 + 恢复表
+
+**审批前置门(任何 kind 之前)**:`effective_approval`(§2.4 多方取严)命中 → 若 `NodeCtx.approval` 已是匹配本世代的有效回执则放行;否则返回 `AwaitingApproval{token}`(**不阻塞**),节点 `Suspended`,继续调度其它节点。
+
+**按 kind 分派:**
+- **Deterministic**:CapabilityResolver 解析 → ParameterBinder 绑(JSON Pointer)→ PolicyEnforcer(门控+六项交集)→ 运行工具 → 产 `ExecutionReceipt`(含 `effect_state`)。
+- **Semantic**:**强制 `side_effect=Pure`**(`validate_structure` 直接拒 `Semantic ∧ !Pure`)——只调模型、不调工具、不产授权、不改图;组 prompt(注入 `last_error` + 按 taint 做数据隔离)→ 一次 schema 约束 LLM → 校验 `output_schema` → `Success`/`SchemaViolation`。
+- **SubAgent**:`父.carve(子预算)` → `DelegationGrant` + 子级 PolicyEnforcer 下跑 → 所有副作用各留独立 `ExecutionReceipt` → `父.settle(子剩余)`(崩溃未确认不归还,§8)。
+
+**恢复表(Evaluator 分类 → RecoveryManager 按回执+预算定动作):**
+| 情形 | 动作 |
+|---|---|
+| `ToolError`,`EffectState=None` | `RetrySameNode{退避, reuse_idempotency_key:true}`(Transient)/ `ResolveAlternative`→`Reretrieve`(Permanent),受 `retry`/`retrieval` |
+| `EffectState=Committed` | **禁重试** → `Compensate` 或继续(下游处理) |
+| `EffectState=Prepared` | `CommitPrepared` 或 `RollbackPrepared` |
+| `EffectState=Unknown` | **禁自动重试** → `QueryInvocationStatus` → 仍未知 `RequestHumanDecision` |
+| `SchemaViolation` | `RetrySameNode{delay:0}` 回灌 `last_error`,受 `retry` |
+| `CapabilityMissing` | `ResolveAlternative`(免费)→ `Reretrieve`(扣 `retrieval`)→ Terminate |
+| `InsufficientEvidence`/`PreconditionFailed` | `Reretrieve` / `ReplanSubgraph` / Terminate(看预算与历史) |
+| `GraphInvalid` | `ReplanSubgraph{from}`(扣 `replan`)→ Terminate |
+| 某类预算不足 | 转下一恢复路径;无可用 → Terminate(唯 `Step` 耗尽 = 全局) |
+
+---
+
+## §4 并发与确定性
+
+**执行并行、决策串行**:`execute()` 并行(受 `ConcurrencyLimits`,Semantic 默认 1-2 单 llama-server;受 `ResolvedResourceClaim` 同 key 串行);`evaluate→recover→consume→改状态→写 trace` 全在串行提交点、**同一 SQLite 事务**(改状态+扣预算+写 Decision 原子,防单点崩溃不一致)。
+
+**可重放(诚实)**:`commit_seq` 是串行提交点递增的**权威事件序**;`logical_order` 仅供比较/展示。
+- **TraceReplay**:不调外部,**注入已记录的 `ExecutionReceipt`/Decision**,按 commit_seq 重建 → `RunState`/`NodeState`/`BudgetLedger`/输出 hash **完全一致**。
+- **ReExecution**:重调,只冻结(模型名/版本/参数、system prompt hash、Skill checksum、工具版本/输入、数据快照、候选集、resolver 结果、env 白名单、依赖版本、workspace 快照)→ **尽力复现,不要求外部结果逐字相同**。
+- **不声称重跑 commit_seq 必然一致**。
+
+**replan = barrier**:停调新节点 → 让 Running 跑完(**不强杀**;Suspended 不等)→ 新子图过 `validate_structure`+`validate_transition`+`validate_authority_delta` → 合法才接入。
+
+---
+
+## §5 接合(全复用)
+
+PolicyEnforcer=`evaluate_invocation`+`effective_tools`;SubAgent=`DelegationGrant`+`carve/settle`;Approval=`ApprovalCard`(token 唤醒 Suspended);CapabilityResolver=`CapabilityCatalog.resolve`+工具索引;ExecutionRuntime=**适配** `autonomy.TaskPlan`(先一致性测试再定复用边界);画布=`WorkflowGraph`;trace=SP2 审计链原料。
+
+---
+
+## §6 不变量
+
+1. **节点 kind**:已存在节点 kind 不可变;replan 新增节点 kind 由 SkillCompiler 生成、经三验证器校验(非 LLM 直写运行图)。
+2. **capability=请求非授权**;授权只在分派裁决。
+3. **副作用安全**:有副作用动作的重试/补偿**必须基于 `EffectState`**;`Committed` 禁重试;`Unknown` 禁自动重试。幂等键由 `InvocationIdentity` 派生,`attempt` 不入身份。
+4. **审批不可绕过、可复用**:多方取严触发;绑具体调用世代;技术重试复用、真变更重申;Semantic 节点恒 `Pure`。
+5. **可重放诚实**:控制流确定;外部结果仅 TraceReplay 注入时严格;`commit_seq` 权威。
+6. **预算**:`consume` 局部检查,某类耗尽只禁该类;唯 `Step` 耗尽全局终止;carve 单调收窄 + settle 归还(崩溃 fail-closed)。
+7. **原子性**:改状态+扣预算+写 trace 同一 SQLite 事务。
+8. **数据污染**:taint 合并单调(Untrusted 传染);来源丢失不得升 Trusted;语义节点对 `PromptInjectionSuspected` 严格隔离。
+9. **全可审计**:状态/预算/审批/恢复/终止进 trace。
+
+---
+
+## §7 故障注入测试矩阵(SP-A 发布门槛)
+
+不再加正常路径;发布门槛 = 下列全过:
+
+| 场景 | 必须结果 |
+|---|---|
+| 写库成功后网络超时 | `EffectState=Unknown`,不自动重试 |
+| 同一幂等键重复提交 | 副作用只发生一次 |
+| 审批后参数被改 | 审批失效,重申 |
+| 审批过期 | 不执行 |
+| 技术重试(attempt+1,世代不变) | 复用审批,不重弹卡片 |
+| Semantic 输出不合 schema | 回灌错误受限重试 |
+| 进程在扣预算后崩溃 | SQLite 恢复后预算与 trace 一致 |
+| 进程在工具完成、写回执前崩溃 | 进入 Unknown,不盲目重跑 |
+| 两节点同时写同一资源 | concurrency lock 强制串行 |
+| 存在 Suspended 节点 | 无关分支继续 |
+| 全部剩余 Suspended | 返回 WaitingForApproval,不空转 |
+| Replan 删 Committed 节点 / 扩权 | 拒绝 |
+| 子 Agent 异常退出 | 未确认预算不归还(fail-closed) |
+| TraceReplay | 状态/预算/结果 hash 完全一致 |
+| ReExecution | 版本冻结,不要求结果逐字相同 |
+| Semantic 节点声明非 Pure | `validate_structure` 拒绝 |
+
+---
+
+## §8 分期(防原型期陷入生产级持久化)
 
 | 档 | 内容 |
 |---|---|
-| **第一版必做(改协议)** | 上面 8 条:ExecutionReceipt/EffectState、RecoveryContext、ApprovalSubject、consume 预算、ReplayMode、concurrency_key、DataEnvelope taint、start/resume/cancel+RunStatus |
-| **第一版轻量** | 「改状态+扣预算+写trace」三步进**同一个 SQLite 事务**(防单点崩溃不一致,零成本);`commit_seq` **单序**定序(logical_order 五元组推迟) |
-| **推迟到多任务/持久化阶段** | BudgetLease 跨进程租约 + 幂等 settle、RunStore 乐观并发、完整 GraphPatch+revision 协商、logical_order 五元组、"先写一致性测试再决定复用多少 TaskPlan"(**原则记住:别为复用旧代码扭曲新协议**,具体接 TaskPlan 时再验) |
+| **第一版必做(本 spec 协议)** | §2 全部协议 + §3 副作用恢复表 + §7 故障矩阵全过 |
+| **第一版轻量** | 改状态+扣预算+写trace 进**单个 SQLite 事务**;`commit_seq` 单序(logical_order 已在协议但比较用) |
+| **推迟(多任务/持久化阶段)** | BudgetLease 跨进程租约 + 幂等 settle、RunStore 乐观并发、完整 GraphPatch + revision 协商、子 Agent 崩溃精确结算(第一版 fail-closed 不归还);TaskPlan 复用边界由一致性测试决定 |
 
-**下一步重心**(评审最该听的一句):不再加正常路径功能,而是用**崩溃 / 重复执行 / 审批过期 / 网络超时 / 副作用未知 / 动态重规划**这些最恶劣场景压测——happy path 与计算层恢复已完整,边际价值全在失败路径与副作用安全。
+---
+
+## §9 设计理由 + 范围外(无第二套定义)
+
+**理由**:控制流升为类型化 DAG → graph-as-trace(计划即 trace 骨架);四类节点 + kind 编译期固定 → model-proposes/kernel-decides 成类型保证;EffectState/回执 → 从"可重放计算编排"到"安全副作用编排"(碰真钱的坎);执行并行/决策串行 + commit_seq → 可重放;审批绑具体调用 + 多方取严 → 第三方学件不可绕过。
+
+**范围外(后续 SP)**:SP-B IntentParser、SP-C CapabilityResolver+ParameterBinder、SP-D ResultNormalizer、画布/运行监控 UI、SP1 T12b skill 检索接线、§8 推迟项。

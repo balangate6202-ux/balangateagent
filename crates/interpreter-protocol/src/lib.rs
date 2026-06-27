@@ -12,7 +12,12 @@
 pub mod hash;
 
 pub mod approval;
-pub mod data;
 pub mod budget;
+pub mod data;
 pub mod graph;
+pub mod invocation;
 pub mod program;
+pub mod recovery;
+pub mod run;
+pub mod trace;
+pub mod traits;

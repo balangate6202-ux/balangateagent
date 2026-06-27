@@ -1,5 +1,7 @@
 # SP-A AgentInterpreter Spine Implementation Plan
 
+> ⛔ **SUPERSEDED — DO NOT EXECUTE.** Replaced by `2026-06-27-sp-a-agent-interpreter-spine-v3.md` (single authority). Kept for history only.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Build the AgentInterpreter spine — compile Skills into a typed `ExecGraph` and execute it deterministically with two-phase dispatch, write-ahead crash safety, side-effect-state-driven recovery, and approval bound to concrete invocations.

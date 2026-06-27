@@ -1,5 +1,7 @@
 # SP-A AgentInterpreter Spine Implementation Plan — v2 (security-faithful)
 
+> ⛔ **SUPERSEDED — DO NOT EXECUTE.** This file has the dual-authority defect (v2 snippets + Phase 0.0 overrides). Replaced by `2026-06-27-sp-a-agent-interpreter-spine-v3.md` (single authority). Kept for history only.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans. Steps use checkbox (`- [ ]`) syntax.
 
 **Supersedes** `2026-06-27-sp-a-agent-interpreter-spine.md` (v1). v1 was structurally sound but its verbatim code under-implemented the frozen §2 (faked grants, name-only arg hashing, single-party policy, stubbed resume, no DAG, double budget) and the coverage map claimed those as covered. v2 fixes the six hard problems below. v1 stays in git for reference; **do not execute v1**.

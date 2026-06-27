@@ -1,6 +1,6 @@
 # AgentInterpreter 脊柱(SP-A)设计 — v3(单一权威协议)
 
-**状态:** ✅ **SP-A v1 核心协议冻结**(§2)。五轮评审收敛,无阻塞项;后续只在实现期落 §10 占位类型,公共接口不再增删。下一步:writing-plans → 故障注入驱动原型。
+**状态:** ✅ **SP-A 协议冻结(v6)**。§2 为概念性类型参考(v5 冻结)。**实现期的权威修正契约在实施计划 v3 §A1–A14**(`docs/superpowers/plans/2026-06-27-sp-a-agent-interpreter-spine-v3.md`):七项安全语义收敛(按 NodeKind 分派执行器解析 / 六域授权+证据覆盖工具与模型 / 真实按值参数绑定 / 多方策略保留 mode-ttl-risk 且 risk 取严修正 / 纯签名审批无 token / SinkClass taint / 单一预算账本+原子 WAL+原子恢复事务+持久 PendingRecovery / Skill 常量信任取决于程序来源 SkillSupplied / 敏感负载加密)。**类型单一归属**:凡 v3 §A 修正或新增的类型(ExecutorTarget/GrantEvidence/CapabilityGrant{target,evidence}/ApprovalRiskRule/SinkClass/ProgramProvenance/PendingRecovery/RuntimeFeatures/PayloadProtector 等),v3 §A 为权威;§2 与之冲突处以 v3 §A 为准。下一步:Phase 0–6 编码,Task 6.3 后代码安全审计,再做 Phase 7–8。
 **日期:** 2026-06-27
 **分解:** AgentInterpreter 运行时的 **SP-A(脊柱)**;SP-B(IntentParser)/SP-C(CapabilityResolver+ParameterBinder)/SP-D(ResultNormalizer)各自立 spec。
 
@@ -69,6 +69,7 @@ pub struct ResolvedResourceClaim { pub key: String, pub access: AccessMode } // 
 
 pub enum ApprovalMode { Never, OncePerInvocation, OncePerNode, Always }
 pub struct ApprovalPolicy { pub reason: String, pub mode: ApprovalMode, pub min_risk: RiskLevel, pub ttl: Duration }
+// v6: 取严合并用 ApprovalRiskRule(AnyRisk>MediumOrAbove>HighOnly,越低阈值越严)替代 min_risk 的 max 语义 —— 见 plan v3 §A4(权威)。
 
 pub enum InputSource {
     Task { json_pointer: String },                       // 首节点:来自 TaskSpec / 用户输入
@@ -120,7 +121,7 @@ pub enum NodeState { Pending, Running, Suspended, Done, Failed, Blocked }
 
 ```rust
 pub enum TrustLevel { Trusted, Untrusted }
-pub enum TaintLabel { UntrustedText, PromptInjectionSuspected, Sensitive, PersonallyIdentifiable, Secret, ExternalNetwork, UserSupplied }
+pub enum TaintLabel { UntrustedText, PromptInjectionSuspected, Sensitive, PersonallyIdentifiable, Secret, ExternalNetwork, UserSupplied, SkillSupplied /* v6: 见 plan v3 §A7 */ }
 pub struct DataEnvelope {
     pub value: serde_json::Value,
     pub provenance: Vec<Provenance>,   // 可由多个上游组合 → Vec

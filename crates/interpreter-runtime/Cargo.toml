@@ -1,0 +1,22 @@
+[package]
+name = "interpreter-runtime"
+version = "0.1.0"
+edition = "2021"
+
+# Phase 3+ implementations of the SP-A protocol traits. Depends on the pure
+# `interpreter-protocol` contract layer, the `agent-contracts` leaf, and the
+# legacy `agent-runtime` (for `SkillManifest`, which `adapter.rs` converts into
+# the typed `SkillProgram` — the legacy manifest stays untouched).
+[dependencies]
+interpreter-protocol = { path = "../interpreter-protocol" }
+agent-contracts = { path = "../agent-contracts" }
+agent-runtime = { path = "../agent-runtime" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+blake3 = "1"
+async-trait = "0.1"
+tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

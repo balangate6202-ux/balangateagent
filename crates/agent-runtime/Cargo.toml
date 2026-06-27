@@ -24,9 +24,8 @@ tokio = { version = "1", features = ["io-util", "net", "rt", "macros", "process"
 regex = "1"
 sha2 = "0.10"
 toml = "0.8"
-# rusqlite is required by tool_index (spec D.3 sqlite backend). Uncomment once network
-# is available to download the crate; until then the in-memory fallback impl is active.
-# rusqlite = { version = "0.31", features = ["bundled"] }
+# rusqlite (bundled = SQLite compiled from C source) backs tool_index (spec D.3).
+rusqlite = { version = "0.31", features = ["bundled"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "io-util", "net"] }

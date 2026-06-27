@@ -1,35 +1,14 @@
-//! 工具/技能向量索引(in-memory HashMap)+ 检索器(cosine)。对账保证索引不留 stale(spec D.3),
+//! 工具/技能向量索引(sqlite)+ 检索器(cosine)。对账保证索引不留 stale(spec D.3),
 //! within 过滤让"Skill 声明的工具子集内再检索"(spec C.8)。
-//!
-//! # Storage note
-//! The backing store is a plain `HashMap<String, (String, Vec<f32>)>`.  The spec (D.3) calls
-//! for a sqlite persistence layer (`rusqlite`), but that crate requires a network download
-//! that is currently unavailable.  The public API is **identical** to the intended rusqlite
-//! version — same method signatures, same return type aliases — so swapping in the sqlite
-//! backend later is a localised change to this file only.  The `Error` type and `Result`
-//! alias mirror what `rusqlite` would export so call sites need no changes.
 
-use std::collections::HashMap;
+use rusqlite::Connection;
 
-// ── Error / Result ───────────────────────────────────────────────────────────
+pub struct ToolIndex { conn: Connection }
 
-/// Stand-in for `rusqlite::Error`.  Replaced wholesale when rusqlite is available.
-#[derive(Debug)]
-pub struct Error(String);
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "tool_index error: {}", self.0)
-    }
+fn to_blob(v: &[f32]) -> Vec<u8> { v.iter().flat_map(|f| f.to_le_bytes()).collect() }
+fn from_blob(b: &[u8]) -> Vec<f32> {
+    b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
 }
-
-impl std::error::Error for Error {}
-
-/// Mirrors `rusqlite::Result<T>`.
-pub type Result<T> = std::result::Result<T, Error>;
-
-// ── Math helpers ─────────────────────────────────────────────────────────────
-
 fn cosine(a: &[f32], b: &[f32]) -> f32 {
     let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
     let na: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
@@ -37,73 +16,64 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
     if na == 0.0 || nb == 0.0 { 0.0 } else { dot / (na * nb) }
 }
 
-// ── ToolIndex ─────────────────────────────────────────────────────────────────
-
-/// In-memory tool vector index.  Swap `HashMap` storage for `rusqlite::Connection` when
-/// the crate is available (API stays identical).
-pub struct ToolIndex {
-    /// `function_name` → `(description, embedding)`
-    store: HashMap<String, (String, Vec<f32>)>,
-}
-
 impl ToolIndex {
-    /// Create an ephemeral in-memory index (mirrors `rusqlite::Connection::open_in_memory()`).
-    pub fn open_in_memory() -> Result<Self> {
-        Ok(Self { store: HashMap::new() })
+    pub fn open_in_memory() -> rusqlite::Result<Self> { Self::from_conn(Connection::open_in_memory()?) }
+    pub fn open(path: &std::path::Path) -> rusqlite::Result<Self> { Self::from_conn(Connection::open(path)?) }
+
+    fn from_conn(conn: Connection) -> rusqlite::Result<Self> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS tool_index(function_name TEXT PRIMARY KEY, description TEXT, embedding BLOB);",
+        )?;
+        Ok(Self { conn })
     }
 
-    /// Open (or create) a persistent index at `path`.
-    /// NOTE: persistence is a no-op in the current in-memory implementation; the path
-    /// argument is accepted so call sites compile unchanged once rusqlite is wired in.
-    pub fn open(_path: &std::path::Path) -> Result<Self> {
-        Ok(Self { store: HashMap::new() })
-    }
-
-    /// Insert or update a tool record.
-    pub fn upsert_tool(&mut self, name: &str, desc: &str, emb: &[f32]) -> Result<()> {
-        self.store.insert(name.to_string(), (desc.to_string(), emb.to_vec()));
+    pub fn upsert_tool(&mut self, name: &str, desc: &str, emb: &[f32]) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO tool_index(function_name, description, embedding) VALUES (?1, ?2, ?3)
+             ON CONFLICT(function_name) DO UPDATE SET description=?2, embedding=?3",
+            rusqlite::params![name, desc, to_blob(emb)],
+        )?;
         Ok(())
     }
 
-    /// Return `true` when `name` exists in the index.
-    pub fn contains(&self, name: &str) -> Result<bool> {
-        Ok(self.store.contains_key(name))
+    pub fn contains(&self, name: &str) -> rusqlite::Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT 1 FROM tool_index WHERE function_name=?1", [name], |_| Ok(())).is_ok())
     }
 
-    /// Reconcile: delete every entry whose `function_name` is absent from `snapshot`
-    /// (spec D.3 — no stale recall).
-    pub fn reconcile_tools(&mut self, snapshot: &[String]) -> Result<()> {
-        self.store.retain(|name, _| snapshot.iter().any(|s| s == name));
+    /// 对账:删除不在 snapshot 里的工具(spec D.3)。
+    pub fn reconcile_tools(&mut self, snapshot: &[String]) -> rusqlite::Result<()> {
+        let existing: Vec<String> = {
+            let mut stmt = self.conn.prepare("SELECT function_name FROM tool_index")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.filter_map(Result::ok).collect()
+        };
+        for name in existing {
+            if !snapshot.iter().any(|s| s == &name) {
+                self.conn.execute("DELETE FROM tool_index WHERE function_name=?1", [&name])?;
+            }
+        }
         Ok(())
     }
 
-    /// Return all `(function_name, embedding)` pairs.
-    fn all(&self) -> Result<Vec<(String, Vec<f32>)>> {
-        Ok(self.store.iter().map(|(k, (_, v))| (k.clone(), v.clone())).collect())
+    fn all(&self) -> rusqlite::Result<Vec<(String, Vec<f32>)>> {
+        let mut stmt = self.conn.prepare("SELECT function_name, embedding FROM tool_index")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, from_blob(&r.get::<_, Vec<u8>>(1)?)))
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
     }
 }
 
-// ── Retriever ─────────────────────────────────────────────────────────────────
-
-/// Cosine brute-force retriever over a `ToolIndex`.  The `search_tools` meta-tool uses
-/// the same `within` filter path (spec C.8).
-pub struct Retriever<'a> {
-    index: &'a ToolIndex,
-}
+/// 检索器:对 ToolIndex 的 cosine 暴力检索。search_tools 元工具也调它(同一过滤,spec C.8)。
+pub struct Retriever<'a> { index: &'a ToolIndex }
 
 impl<'a> Retriever<'a> {
     pub fn new(index: &'a ToolIndex) -> Self { Self { index } }
 
-    /// Return the top-`k` tool names ranked by cosine similarity to `query`.
-    ///
-    /// `within = Some(set)` restricts the search to the named subset (Skill-declared tools,
-    /// spec C.8).  `within = None` searches the full index.
-    pub fn retrieve_tools(
-        &self,
-        query: &[f32],
-        within: Option<&[String]>,
-        k: usize,
-    ) -> Result<Vec<String>> {
+    /// 召回 top-k。`within=Some(set)` 时只在该集合内检索(Skill 声明子集)。
+    pub fn retrieve_tools(&self, query: &[f32], within: Option<&[String]>, k: usize)
+        -> rusqlite::Result<Vec<String>> {
         let mut scored: Vec<(String, f32)> = self
             .index
             .all()?
@@ -115,8 +85,6 @@ impl<'a> Retriever<'a> {
         Ok(scored.into_iter().take(k).map(|(name, _)| name).collect())
     }
 }
-
-// ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -142,9 +110,6 @@ mod tests {
         let q = vec3(0.9, 0.1, 0.0);
         let r = Retriever::new(&idx);
         assert_eq!(r.retrieve_tools(&q, None, 1).unwrap(), vec!["a".to_string()]);
-        assert_eq!(
-            r.retrieve_tools(&q, Some(&["b".into()]), 1).unwrap(),
-            vec!["b".to_string()]
-        );
+        assert_eq!(r.retrieve_tools(&q, Some(&["b".into()]), 1).unwrap(), vec!["b".to_string()]);
     }
 }

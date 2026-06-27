@@ -92,6 +92,7 @@ pub use conversation::{
 };
 pub use decompose::{SubTask, assemble_report, decompose_task, structural_split};
 pub use control::{BudgetLedger, TaskControl, Termination};
+pub use agent_core::RiskLevel;
 pub use intent::{CapabilityAxis, IntentSignal};
 pub use kernel::{KernelController, RetrieveGate, ResultTransition, StepResult, ToolError};
 pub use dispatch::{Dispatch, ToolExecutor, ToolRegistry, ToolSpec, dispatch_tool_call};

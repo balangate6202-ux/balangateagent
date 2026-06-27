@@ -227,14 +227,14 @@ pub enum TraceEvent {
 
 ## §3 执行语义 + 恢复表
 
-**审批前置门(任何 kind 之前)**:`effective_approval`(§2.4 多方取严)命中 → 若 `NodeCtx.approval` 已是匹配本世代的有效回执则放行;否则返回 `AwaitingApproval{token}`(**不阻塞**),节点 `Suspended`,继续调度其它节点。
+**审批前置门(任何 kind 之前)**:`effective_approval`(§2.4 多方取严)命中 → NodeExecutor **比对** `NodeCtx.approval.subject` 的 `resolved_tool_id / normalized_args_hash / capability_grant_hash / policy_hash / invocation_generation` 与当前调用是否全等且 `expires_at` 未过期:全等→放行;否则(无回执/任一 hash 不符/已过期)→ 作废并返回 `AwaitingApproval{token}`(**不阻塞**),节点 `Suspended`,继续调度其它节点。**(这是 P0-4 的实际生效点:ApprovalSubject 定义"绑什么",此处比对才是"绑定如何被强制"。)**
 
 **按 kind 分派:**
 - **Deterministic**:CapabilityResolver 解析 → ParameterBinder 绑(JSON Pointer)→ PolicyEnforcer(门控+六项交集)→ 运行工具 → 产 `ExecutionReceipt`(含 `effect_state`)。
 - **Semantic**:**强制 `side_effect=Pure`**(`validate_structure` 直接拒 `Semantic ∧ !Pure`)——只调模型、不调工具、不产授权、不改图;组 prompt(注入 `last_error` + 按 taint 做数据隔离)→ 一次 schema 约束 LLM → 校验 `output_schema` → `Success`/`SchemaViolation`。
 - **SubAgent**:`父.carve(子预算)` → `DelegationGrant` + 子级 PolicyEnforcer 下跑 → 所有副作用各留独立 `ExecutionReceipt` → `父.settle(子剩余)`(崩溃未确认不归还,§8)。
 
-**恢复表(Evaluator 分类 → RecoveryManager 按回执+预算定动作):**
+**恢复表(输入:`RecoveryContext`,`ctx.receipt.effect_state` 可见;Evaluator 分类 → RecoveryManager 定动作+扣预算):**
 | 情形 | 动作 |
 |---|---|
 | `ToolError`,`EffectState=None` | `RetrySameNode{退避, reuse_idempotency_key:true}`(Transient)/ `ResolveAlternative`→`Reretrieve`(Permanent),受 `retry`/`retrieval` |

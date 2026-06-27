@@ -17,6 +17,7 @@
 // --- Core base (always compiled) ---
 pub mod adapters;
 pub mod agent;
+pub mod embedding;
 pub mod tool_adapter;
 pub mod catalog;
 pub mod checkpoint;
@@ -67,6 +68,7 @@ pub mod delegation;
 
 // --- Core base re-exports ---
 pub use catalog::{CapabilityCatalog, effective_tools};
+pub use embedding::{Embedder, Embedding, LlamaEmbedder, ScriptedEmbedder};
 pub use adapters::mcp_adapter::McpToolAdapter;
 pub use adapters::native_adapter::NativeToolAdapter;
 pub use tool_adapter::{DiscoveredTool, ToolAdapter, discover_all};

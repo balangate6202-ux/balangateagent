@@ -700,3 +700,226 @@ These v1 task code blocks are correct as-is and are reused verbatim (cite v1 pla
 ## Release gate (v2)
 
 SP-A v1 is done when: (a) `cargo check` clean at every commit; (b) `cargo test` green workspace-wide; (c) every ✅-real row above passes as an actual end-to-end or store-level fault test (not a type/helper test); (d) no faked grant/policy/args — verified by a test asserting `prepared.capability_grant_hash == canonical_hash(resolver_output)` and `normalized_args_hash` changes with a value change.
+
+---
+
+# Phase 0.0 — Security-semantics closure (MANDATORY before any agent executes Phase 0–6)
+
+These seven corrections **supersede** the conflicting snippets in the "Critical code" section above. Implement them as written. After Phase 0–6, a code audit runs before Phase 7 (Interpreter) and Phase 8 (fault matrix).
+
+## 0.0-1 — Executor resolution dispatched by NodeKind (Semantic does NOT use the tool resolver)
+
+Replace the single `DefaultCapabilityResolver.resolve(...)` call in `prepare()` with a kind-dispatched `ExecutorResolver`. A Semantic node must resolve a *model* executor and a model grant — never require a tool `capability_ref`.
+
+```rust
+pub enum ResolvedExecutor {
+    Tool { tool: ResolvedTool, grant: CapabilityGrant },
+    Model { model: ResolvedModel, grant: CapabilityGrant },
+    SubAgent { profile: ResolvedAgentProfile, grant: CapabilityGrant }, // v1: never reached (rejected at validation, see 0.0-8)
+}
+pub trait ExecutorResolver {
+    fn resolve(&self, node: &ExecNode, ctx: &ResolutionContext) -> Result<ResolvedExecutor, ResolveError>;
+}
+// DefaultExecutorResolver:
+//   Deterministic => tool path: resolve_tool + six-scope grant (0.0-4) + tool sink classes (0.0-9)
+//   Semantic      => model path: resolve_model + model grant (axes from node.capability ∩ model-allowed);
+//                    NO tool lookup; data-egress/model policy evaluated instead.
+//   SubAgent      => Err(ResolveError::UnsupportedNodeKind)  // defense in depth; primary reject is validation.
+// prepare() calls executor_resolver.resolve(...) and matches the variant to build the executor identity + grant.
+```
+
+## 0.0-2 — Canonical numbers coherent + `Result` (no panic, no `1.0==1` contradiction, no exponent)
+
+Decision (chosen): **forbid fractional JSON floats in hashed payloads.** Integers hash as their decimal form; any non-integer-valued float → `Err`. Money/precision fields MUST be passed as string-decimal objects (`{"decimal":"123.4500","scale":4}`), never JSON floats. This removes all float-canonicalization ambiguity and the `1.0` problem (there are no fractional floats to canonicalize). `canonical_hash` returns `Result` and never panics on security inputs.
+
+```rust
+#[derive(Debug)] pub enum CanonicalizationError { NonFiniteNumber, FractionalFloat, Serialize(String) }
+
+pub fn canonical_hash<T: Serialize>(value: &T) -> Result<String, CanonicalizationError> {
+    Ok(blake3::hash(&canonical_bytes(value)?).to_hex().to_string())
+}
+fn canon_number(n: &serde_json::Number) -> Result<String, CanonicalizationError> {
+    if let Some(i) = n.as_i64() { return Ok(i.to_string()); }
+    if let Some(u) = n.as_u64() { return Ok(u.to_string()); }
+    let f = n.as_f64().ok_or(CanonicalizationError::Serialize("number".into()))?;
+    if !f.is_finite() { return Err(CanonicalizationError::NonFiniteNumber); }
+    if f.fract() != 0.0 { return Err(CanonicalizationError::FractionalFloat); } // callers use string decimals
+    Ok(format!("{}", f as i128))
+}
+```
+All call sites that build `*_hash` must propagate the `Result` (no `expect`). Test vectors: integer stable; `NAN`/`INFINITY`→Err; `1.5`→Err (forces string-decimal); key-order independence; supplementary-plane chars stable; 64-char lowercase hex. Object key sort documented as bytewise over UTF-8 (note: equals UTF-8 codepoint order for BMP; acceptable for our key space which is ASCII identifiers).
+
+## 0.0-3 — Binder returns owned `BoundValue`; explicit optional/default semantics
+
+```rust
+pub enum BoundValue { Present { value: Value, envelope: DataEnvelope }, Omitted }
+
+pub fn resolve_binding(b: &InputBinding, task: &Value, upstream: &BTreeMap<String, DataEnvelope>,
+                       secrets: &dyn SecretResolver) -> Result<BoundValue, BindError> {
+    let found: Option<(Value, DataEnvelope)> = match &b.source {
+        InputSource::Constant { value } => Some((value.clone(), DataEnvelope::trusted(value.clone()))),
+        InputSource::Task { json_pointer } => task.pointer(json_pointer).map(|v| (v.clone(), DataEnvelope::user(v.clone()))),
+        InputSource::Node { node_id, json_pointer } => upstream.get(node_id)
+            .and_then(|up| up.value.pointer(json_pointer).map(|v| (v.clone(), up.derive(v.clone())))),
+        InputSource::SecretRef { secret_id } => {
+            let (ver, dig) = secrets.digest(secret_id).ok_or(BindError::UnknownSecret(secret_id.clone()))?;
+            let sb = serde_json::json!({ "secret_ref": secret_id, "secret_version": ver, "secret_digest": dig });
+            Some((sb.clone(), DataEnvelope::secret(sb)))
+        }
+    };
+    match found {
+        Some((value, envelope)) => Ok(BoundValue::Present { value, envelope }),     // path exists → real value+envelope
+        None => match (&b.default, b.required) {
+            (Some(d), _) => Ok(BoundValue::Present { value: d.clone(), envelope: DataEnvelope::trusted(d.clone()) }), // default = Trusted Constant (NOT inheriting missing-upstream taint)
+            (None, false) => Ok(BoundValue::Omitted),                                // optional, no default → omit field entirely
+            (None, true)  => Err(BindError::MissingRequired(b.as_param.clone())),     // required, no default → error
+        },
+    }
+}
+// Binder assembles args: insert only Present values; Omitted params are absent from the args object.
+// normalized_args_hash = canonical_hash over the assembled (value) object — propagates Result (0.0-2).
+```
+
+## 0.0-4 — Resolver consumes all six authorization scopes + grant evidence
+
+```rust
+pub struct ResolutionContext {
+    pub system_tools: ToolSet, pub tenant_tools: ToolSet, pub user_tools: ToolSet,
+    pub skill_tools: ToolSet, pub delegated_tools: ToolSet, pub environment_tools: ToolSet,
+}
+pub struct GrantEvidence { pub system_hash: String, pub tenant_hash: String, pub user_hash: String,
+    pub skill_hash: String, pub delegation_hash: String, pub environment_hash: String }
+pub struct CapabilityGrant { pub axes: Vec<CapabilityAxis>, pub tools: Vec<String>, pub evidence: GrantEvidence }
+
+// resolve (tool path): tool must be in the intersection of ALL SIX scopes; axes intersected with what each scope
+// permits. effective_tools = system ∩ tenant ∩ user ∩ skill ∩ delegated ∩ environment (reuse SP1 effective_tools
+// six-term logic). evidence = per-scope canonical_hash of that scope's tool set, so the grant PROVES it came from
+// the intersection, not an ad-hoc construction. capability_grant_hash = canonical_hash(&grant) (covers evidence).
+// If the requested tool/axes are not in the intersection → ResolveError (fail-closed). Delegation None ⇒ ALL
+// (per SP1 semantics), represented as the full set in ctx.delegated_tools.
+```
+
+## 0.0-5 — Full ApprovalMode/TTL/Risk preserved + random approval token
+
+```rust
+pub struct EffectivePolicyDecision {
+    pub sources: PolicySources,                       // per-party PolicyDecision (skill/system/tenant/user/tool/env/se_floor/taint)
+    pub final_decision: PolicyDecision,               // strictest
+    pub effective_approval: Option<EffectiveApprovalPolicy>, // Some iff final_decision == RequireApproval
+}
+pub struct EffectiveApprovalPolicy { pub mode: ApprovalMode, pub ttl: Duration, pub min_risk: RiskLevel, pub reasons: Vec<String> }
+// strictness: Mode Always>OncePerInvocation>OncePerNode>Never; Risk = max(min_risk over requiring parties);
+//             TTL = min(ttl over requiring parties); Decision Deny>RequireApproval>Allow.
+// policy_hash = canonical_hash(&EffectivePolicyDecision) — covers mode/ttl/risk so any tightening invalidates a stale approval.
+
+// Approval token is an unpredictable nonce, NOT prepared_hash:
+pub struct ApprovalRequest { pub approval_id: String, pub token_hash: String, pub subject: ApprovalSubject }
+// token = CSPRNG nonce (e.g. 32 random bytes, hex). Store token_hash = canonical_hash(&token). prepared_hash is for
+// binding/identity only. PrepareResult::AwaitingApproval carries { request: ApprovalRequest, prepared }.
+// expires_at on the subject = prepared_at + effective_approval.ttl (mode/risk recorded for the approver UI + audit).
+```
+
+## 0.0-6 — RecoveryRunner must propagate WAL errors; lock conflict is scheduling state, not a receipt
+
+```rust
+pub enum RecoveryRunError { ResultPersistenceUnknown { invocation_id: String, source: StoreError }, Prepare(PrepareResult), Stale, StartPersist(StoreError) }
+pub enum DispatchOutcome { Ran(ExecutionReceipt), Busy, Suspended(HumanRequest), PrepareFailed(PrepareResult) }
+
+impl RecoveryRunner {
+    pub async fn run(&self, run_id: &str, op: &RecoveryInvocation, locks: &mut LockTable)
+        -> Result<DispatchOutcome, RecoveryRunError> {
+        let prepared = match self.executor.prepare(&self.build_req(run_id, op)).await {
+            PrepareResult::Ready(p) => p,
+            PrepareResult::AwaitingApproval { request, .. } => return Ok(DispatchOutcome::Suspended(HumanRequest::Approval { token: request.token_hash })),
+            other => return Ok(DispatchOutcome::PrepareFailed(other)),
+        };
+        let lease = match locks.with_claims_begin(&prepared.identity_key(), &prepared.resource_claims) {
+            Ok(l) => l, Err(_) => return Ok(DispatchOutcome::Busy),   // Busy ≠ ExecutionReceipt
+        };
+        if self.executor.revalidate(&prepared).await.is_err() { lease.release(); return Err(RecoveryRunError::Stale); }
+        self.store.commit_invocation_start(run_id, &prepared).map_err(RecoveryRunError::StartPersist)?; // ? NOT .ok()
+        let receipt = self.executor.execute(&prepared).await;        // only after WAL start is durable
+        let res = self.store.commit_invocation_result(run_id, &op.node_id, &receipt,
+            DecisionKind::Recovered(op.node_id.clone()), NodeState::Done, &BudgetDelta::none());
+        lease.release();
+        match res { Ok(()) => Ok(DispatchOutcome::Ran(receipt)),
+            Err(e) => Err(RecoveryRunError::ResultPersistenceUnknown { invocation_id: receipt.invocation_id, source: e }) }
+    }
+}
+// SAME rule applies to the main interpreter loop: commit_invocation_start with `?`/explicit handling — never `.ok()`
+// before an external call. Lock conflict in the main loop → mark node Blocked/Deferred, not a fake receipt.
+```
+
+## 0.0-7 — Recovery budget + state + Decision in one atomic transaction
+
+`consume_budget` becomes a private helper inside the store; the interpreter/RecoveryRunner uses ONE atomic call so a crash can never leave "budget spent but no recovery Decision".
+
+```rust
+// RunStore (public):
+fn commit_recovery_transition(&self, run_id: &str, node_id: &str, action: &RecoveryAction,
+    budget_delta: &BudgetDelta, new_state: NodeState, human: Option<&HumanRequest>,
+    decision: DecisionKind) -> Result<(), StoreError>;
+// One transaction: apply budget_delta + record action + set node state + (optional) persist HumanRequest + append Decision.
+// consume_budget(...) is now a private fn used INSIDE commit_invocation_start / commit_recovery_transition only.
+// Spine: on a NeedsRecovery verdict it computes (action, budget_delta, new_state, human?) then makes ONE
+// commit_recovery_transition call; only after it returns Ok does it act (retry/dispatch RecoveryRunner/suspend).
+```
+
+## 0.0-8 (P1) — Deferred SubAgent rejected at validation, not at runtime
+
+```rust
+pub struct RuntimeFeatures { pub supported_node_kinds: std::collections::BTreeSet<NodeKind> } // v1 = {Deterministic, Semantic}
+// StructureValidator gains a RuntimeFeatures and rejects unsupported kinds up front:
+//   if !features.supported_node_kinds.contains(&node.kind) => Err(GraphError::UnsupportedNodeKind(node.id, node.kind))
+// So a SubAgent-containing Skill fails compile/validation (before any prepare/persist/schedule), not after.
+// Enabling SubAgent later = add NodeKind::SubAgent to RuntimeFeatures + implement its executor path.
+```
+
+## 0.0-9 (P1) — Taint sink keyed on SinkClass, not just SideEffectClass
+
+```rust
+pub enum SinkClass { StructuredData, FilePath, Sql, ShellCommand, Url, TradeInstruction, ModelSystemInstruction, ExternalDataEgress }
+// ResolvedTool/ResolvedModel gain: pub sink_classes: Vec<SinkClass>. Per-param sink mapping comes from tool metadata.
+// DefaultTaintPolicy.sink(side_effect, sink_classes, input_envelopes) — minimum hard rules (v1):
+//   untrusted/PromptInjectionSuspected input reaching a param whose sink ∈
+//     {ShellCommand, Sql, TradeInstruction, ExternalDataEgress, ModelSystemInstruction} => Deny
+//   reaching {FilePath, Url} or any Reversible write => RequireApproval
+//   StructuredData / pure-read => Allow
+// A ReadOnly-but-SQL tool is therefore still gated/denied for tainted input (fixes "ReadOnly looks safe" hole).
+```
+
+## 0.0-10 (P1) — Locks: guaranteed release (closure/lease) + same-key merge
+
+```rust
+// Prefer a scoped API that cannot leak on early return/panic:
+impl LockTable {
+    pub async fn with_claims<F, Fut, R>(&shared, owner: &str, claims: &[ResolvedResourceClaim], f: F) -> Result<R, LockError>
+        where F: FnOnce() -> Fut, Fut: std::future::Future<Output = R>;
+    // acquires (merging duplicate keys: ExclusiveWrite supersedes SharedRead for the same key+owner), runs f,
+    // releases in all paths. (Backed by Arc<Mutex<Inner>> so a Drop guard also releases.)
+}
+// If a manual handle is exposed, name it LockLease (explicit release) — never call a non-Drop struct "LockGuard".
+```
+
+## 0.0-11 (P1) — Secrets materialized at the EXACT prepared version
+
+```rust
+pub trait SecretMaterializer {
+    fn materialize_exact(&self, secret_ref: &str, version: &str, expected_digest: &str) -> Result<SecretMaterial, SecretError>;
+}
+// ToolHost.invoke uses materialize_exact(ref, prepared_version, prepared_digest) — never "latest". On
+// VersionMismatch/DigestMismatch => the invocation is invalid: PreparedInvocation discarded, execution_generation+1,
+// re-prepare (and re-approve if required). Real secret material never enters trace/args (only ref+version+digest).
+```
+
+## 0.0-12 (P1) — JSON Schema validation: fixed draft + implementation
+
+```rust
+// Semantic output_schema validation uses JSON Schema Draft 2020-12 via the `jsonschema` crate (add to
+// interpreter-runtime deps). output_schema: serde_json::Value is COMPILED once per node and validated against the
+// model output; failure => NodeOutcome::SchemaViolation. `output_schema: Value` is NOT itself "validation done".
+```
+
+## Phase 0.0 acceptance
+
+Phase 0.0 is complete when these are written into the protocol/runtime task code AND unit tests assert: (1) a Semantic node with no tool `capability_ref` prepares successfully via the model path; (2) `canonical_hash(1.5)` is `Err`, integers stable, no panic; (3) optional-no-default binding omits the field, default does not inherit upstream taint; (4) a grant carries six-scope evidence and resolution fails when a scope excludes the tool; (5) tightening any party's policy changes `policy_hash`; approval token ≠ prepared_hash; (6) `commit_invocation_start` failure aborts before any execute; lock conflict yields Busy not a receipt; (7) recovery budget+state+Decision land in one transaction (crash between leaves them consistent). **Only then** may agents run Phase 0–6. A code audit precedes Phase 7–8.

@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Core APIs including event listen/emit, so the webview receives live updates (token streaming, deep-task steps, thinking preview). Without core:event the frontend's listen() silently receives nothing.",
+  "windows": ["*"],
+  "permissions": ["core:default"]
+}

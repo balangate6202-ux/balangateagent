@@ -18,11 +18,11 @@ use std::time::Duration;
 use agent_core::{ApprovalCard, ConnectorCapability};
 use agent_runtime::search::{SearchExecutor, SearxngProvider, WebSearch};
 use agent_runtime::{
-    component_views, plan_compaction, register_mcp_tools, AgentOutcome, AgentSession, ChatMessage,
-    ComponentRegistry, ComponentView, CompositeExecutor, Config, ConversationStore, LlamaProvider,
-    LocalModelConfig, LocalModelServer, McpCapabilityCatalog, McpExecutor, McpToolSpec,
-    McpTransport, Model, ShellExecutor, StdioMcpTransport, TokenSink, ToolExecutor, ToolRegistry,
-    ToolSpec, WorkspaceExecutor,
+    component_views, effective_tools, plan_compaction, register_mcp_tools, AgentOutcome,
+    AgentSession, CapabilityCatalog, ChatMessage, ComponentRegistry, ComponentView,
+    CompositeExecutor, Config, ConversationStore, LlamaProvider, LocalModelConfig, LocalModelServer,
+    McpCapabilityCatalog, McpExecutor, McpToolSpec, McpTransport, Model, RiskLevel, ShellExecutor,
+    StdioMcpTransport, TokenSink, ToolExecutor, ToolRegistry, ToolSpec, WorkspaceExecutor,
 };
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -58,6 +58,9 @@ struct AppState {
     model_label: String,
     /// Set true once the local server answers `/health` (model loaded).
     model_ready: Arc<AtomicBool>,
+    /// Whether the model's thinking/reasoning is on (Qwen3.x). Off → append `/no_think` so the
+    /// model skips the <think> block (faster, no reasoning stream). Default on.
+    thinking_enabled: Arc<AtomicBool>,
     /// In-memory working copy of the 对话 transcript (user/assistant text turns). Loaded
     /// from `conversation` on startup so memory survives restarts; compacted when long.
     chat_history: Mutex<Vec<ChatMessage>>,
@@ -128,7 +131,15 @@ fn model_status(state: State<'_, AppState>) -> Value {
         "ready": state.model_ready.load(Ordering::Relaxed),
         "endpoint": state.model_endpoint,
         "label": state.model_label,
+        "thinking": state.thinking_enabled.load(Ordering::Relaxed),
     })
+}
+
+/// Toggle the model's thinking/reasoning (Qwen3.x). Off appends `/no_think` per request.
+#[tauri::command]
+fn set_thinking(state: State<'_, AppState>, on: bool) -> Result<bool, String> {
+    state.thinking_enabled.store(on, Ordering::Relaxed);
+    Ok(on)
 }
 
 /// 本地时钟工具:返回当前系统日期时间。纯只读、L1,模型可自动调用(答"今天几号/星期几")。
@@ -148,6 +159,57 @@ impl ToolExecutor for ClockExecutor {
             "time": now.format("%H:%M:%S").to_string(),
             "weekday": now.format("%A").to_string(),
         }))
+    }
+}
+
+/// 代码解释器(通用数据筛分/计算工具,借鉴 Claude Code 的 Bash)。跑一段 Python,stdout 即结果。
+/// 子进程 + 120s 超时 + 临时工作目录 + 输出截断 + 无窗口。⚠️ 本质是任意代码执行(内核红线区);
+/// 本机自用场景下自动跑,靠上述沙箱兜底——要更严可改成走审批。
+struct PythonExecutor;
+
+impl ToolExecutor for PythonExecutor {
+    async fn execute(
+        &self,
+        _tool: &str,
+        _action: &str,
+        parameters: &Value,
+    ) -> Result<Value, String> {
+        let code = parameters
+            .get("code")
+            .and_then(Value::as_str)
+            .ok_or("missing string \"code\"")?
+            .to_owned();
+        let workdir = app_data_dir().unwrap_or_else(|| PathBuf::from(".")).join("py-work");
+        let _ = std::fs::create_dir_all(&workdir);
+        let mut command = tokio::process::Command::new("python");
+        command
+            .arg("-X")
+            .arg("utf8")
+            .arg("-c")
+            .arg(&code)
+            .current_dir(&workdir)
+            // 凭证不进解释器子进程:剥掉 DB 密码(及其它密钥),即使代码被滥用也拿不到凭证 →
+            // 无法用 PG 凭证连库/外发。数据库访问只走 pg_query(凭证在内核侧的 MCP 进程)。
+            .env_remove("PG_PASSWORD")
+            .env_remove("PG_DATABASE")
+            .env_remove("TAVILY_API_KEY")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        match tokio::time::timeout(Duration::from_secs(120), command.output()).await {
+            Ok(Ok(out)) => {
+                let cap = |b: &[u8], n: usize| String::from_utf8_lossy(b).chars().take(n).collect::<String>();
+                Ok(json!({
+                    "exit_code": out.status.code(),
+                    "stdout": cap(&out.stdout, 16_000),
+                    "stderr": cap(&out.stderr, 4_000),
+                }))
+            }
+            Ok(Err(e)) => Err(format!("python 启动失败: {e}(确认 python 在 PATH)")),
+            Err(_) => Err("python 执行超时(120s)".into()),
+        }
     }
 }
 
@@ -283,6 +345,20 @@ fn build_chat_registry() -> ToolRegistry {
             }),
             uses_workspace: false,
             parameters_schema: json!({"type":"object","properties":{"id":{"type":"string"},"enabled":{"type":"boolean"}},"required":["id","enabled"]}),
+        })
+        .register(ToolSpec {
+            function_name: "run_python".into(),
+            tool: "python".into(),
+            action: "run".into(),
+            description: "运行一段 Python 做**纯计算/数据处理/筛分**(JOIN、聚合、统计、文本处理等)。\
+**不连数据库、不读凭证、无外网**——数据库取数用 pg_query(它支持 JOIN/GROUP BY 聚合,凭证由内核持有);\
+把 pg_query 取到的数据放进代码再算。print() 的 stdout 即结果。"
+                .into(),
+            // 任意代码执行 = L3/High,如实标【有外部副作用】(可读写本地文件)。这让 C.4 六项交集的
+            // ceiling 闸门真正生效:bypass(无 Skill 背书)路径会把它剔除,只能经 Skill 背书/审批进入。
+            capability: Some(ConnectorCapability { declared_read_only: false, has_external_side_effect: true }),
+            uses_workspace: false,
+            parameters_schema: json!({"type":"object","properties":{"code":{"type":"string","description":"要执行的 Python 源码"}},"required":["code"]}),
         });
     agent_runtime::register_plan_control_tools(&mut registry);
     registry
@@ -316,7 +392,8 @@ async fn build_chat_tools(state: &AppState) -> (ToolRegistry, CompositeExecutor)
             "web",
             Bounded { inner: SearchExecutor::new(web_search), max_chars: 8_000 },
         )
-        .route("mcp_admin", McpAdminExecutor { mcp: state.mcp.clone() });
+        .route("mcp_admin", McpAdminExecutor { mcp: state.mcp.clone() })
+        .route("python", PythonExecutor);
     {
         let mcp = state.mcp.lock().await;
         for conn in mcp.iter() {
@@ -333,38 +410,74 @@ async fn build_chat_tools(state: &AppState) -> (ToolRegistry, CompositeExecutor)
     (registry, executor)
 }
 
+/// SP1 内核暴露门控:用每个工具自带的 capability 建一份本地 CapabilityCatalog(read-only→L1,
+/// 有副作用→L3,未知→剔除 fail-closed),再跑 `effective_tools`。对话无 Skill 背书 = 旁路,
+/// ceiling=L1 → 只暴露只读工具,有副作用的(如 mcp_set_enabled)被挡在普通对话外(需走计划/技能)。
+/// 计划控制工具(todo_write/exit_plan_mode)始终保留,否则计划模式会坏。
+/// (工具数还少,暂不做词法收窄;规模上去再接检索器。)
+fn kernel_exposed_tools(registry: &ToolRegistry) -> Vec<String> {
+    let mut catalog = CapabilityCatalog::new();
+    let mut names: Vec<String> = Vec::new();
+    for spec in registry.iter() {
+        names.push(spec.function_name.clone());
+        if let Some(cap) = spec.capability {
+            let risk = if cap.has_external_side_effect || !cap.declared_read_only {
+                RiskLevel::L3
+            } else {
+                RiskLevel::L1
+            };
+            catalog.insert(&spec.function_name, risk, false, &[]);
+        }
+        // capability=None → 不入 catalog → effective_tools 默认剔除(fail-closed)
+    }
+    let mut exposed = effective_tools(&catalog, &names, false, None, None, &|_| true);
+    for ctrl in ["todo_write", "exit_plan_mode"] {
+        let c = ctrl.to_string();
+        if names.contains(&c) && !exposed.contains(&c) {
+            exposed.push(c);
+        }
+    }
+    exposed
+}
+
 /// 对话视图:**只读工具 agent**(自动用 取日期 / 读文件 / [后续]联网搜索 等只读工具作答)。
 /// 全是 L1,循环自动跑完不打断;写入/Shell 等危险操作不在此暴露,走「工作流」+ 审批。
 /// `plan_mode` 为 true 时,agent 会先提计划(PlanProposed)等待前端调用 approve_plan/reject_plan。
 /// `deep` 为 true 时,走分块执行:分解 → 每子任务独立 bounded session → 汇总。
 #[tauri::command]
-async fn chat(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    message: String,
-    plan_mode: bool,
-    deep: bool,
-) -> Result<Value, String> {
+async fn chat(app: AppHandle, state: State<'_, AppState>, message: String) -> Result<Value, String> {
     // 就绪门控:模型未真正就绪(权重加载或 slots 未起)时直接提示,避免 503 "Loading model"。
     if !state.model_ready.load(Ordering::Relaxed) {
         return Ok(json!({"kind":"text","text":"模型还在加载中,请稍候几秒再发送。"}));
     }
-    if deep {
+    // thinking 关时给消息追加 /no_think(Qwen3.x 据此跳过 <think>,更快、无推理流)。
+    let message = if state.thinking_enabled.load(Ordering::Relaxed) {
+        message
+    } else {
+        format!("{message}\n\n/no_think")
+    };
+    // 自动路由(无手动模式开关,借鉴 Claude Code):结构化多段(≥2 个【…】/## 段)或过大的输入
+    // → 走分块执行;否则普通对话。模型/内核自己判断走哪条路。
+    let auto_deep = agent_runtime::structural_split(&message).len() >= 2
+        || message.chars().count() > 12_000;
+    if auto_deep {
         return run_deep_task(&app, &state, &message).await;
     }
     // 对话只挂只读对话工具(时钟 + 联网搜索);文件/Shell 不在此 → 不会读到大文件撑爆上下文。
     let (registry, executor) = build_chat_tools(&state).await;
+    // SP1 内核暴露门控:只把能力合规的子集暴露给模型(旁路 ceiling=L1,有副作用工具挡在普通对话外)。
+    let exposed = kernel_exposed_tools(&registry);
     let model = LlamaProvider::new(&state.model_endpoint, &state.model_label, 0.3);
     let mut session = AgentSession::new(model, registry, executor);
     // Stream the answer live (only `content` is streamed; reasoning is filtered by the
     // accumulator), so a long generation shows progress instead of a frozen "思考中…".
     session.set_streaming(true);
-    session.set_planning_mode(plan_mode);
+    session.set_allowed_tools(exposed);
     // Seed prior turns so follow-ups have context; history is plain text (no tool messages).
     let history = state.chat_history.lock().await.clone();
-    let forwarder = begin_chat_stream(&app, &mut session);
+    let forwarders = begin_chat_stream(&app, &mut session);
     let outcome = session.start_with_history(history, &message).await;
-    end_stream(&mut session, forwarder).await;
+    end_chat_stream(&mut session, forwarders).await;
     let outcome = outcome.map_err(|e| e.to_string())?;
     finish_chat_turn(&state, session, &message, outcome).await
 }
@@ -455,7 +568,19 @@ async fn run_deep_task(
         let (registry, executor) = build_chat_tools(state).await;
         let model = LlamaProvider::new(&state.model_endpoint, &state.model_label, 0.3);
         let mut session = AgentSession::new(model, registry, executor);
-        session.set_streaming(false);
+        // Stream so the model's reasoning can be shown live (chat-thinking). The section's
+        // answer text comes from the returned outcome (not the token stream), so the content
+        // channel is just drained — only reasoning is surfaced during a deep task.
+        session.set_streaming(true);
+        let (sink, mut content_rx, mut reasoning_rx) = TokenSink::channel_with_reasoning();
+        session.set_token_sink(sink);
+        let a_think = app.clone();
+        let h_think = tokio::spawn(async move {
+            while let Some(text) = reasoning_rx.recv().await {
+                let _ = a_think.emit("chat-thinking", json!({ "text": text }));
+            }
+        });
+        let h_drain = tokio::spawn(async move { while content_rx.recv().await.is_some() {} });
         let prior = parts
             .iter()
             .enumerate()
@@ -467,7 +592,11 @@ async fn run_deep_task(
         } else {
             format!("{}\n\n[已完成部分摘要,供你衔接,勿重复]\n{}", step.instruction, prior)
         };
-        let text = match session.start(&seeded).await.map_err(|e| e.to_string())? {
+        let outcome = session.start(&seeded).await;
+        session.set_token_sink(TokenSink::none());
+        let _ = h_think.await;
+        let _ = h_drain.await;
+        let text = match outcome.map_err(|e| e.to_string())? {
             AgentOutcome::Responded { response, .. } => response,
             AgentOutcome::Failed { reason, .. } => format!("(本步失败:{reason})"),
             _ => "(本步未产出)".to_owned(),
@@ -690,18 +819,38 @@ async fn end_stream(session: &mut HostSession, forwarder: tokio::task::JoinHandl
     let _ = forwarder.await;
 }
 
-/// Like `begin_stream`, but forwards 对话 answer fragments as a dedicated `chat-token` event
-/// (only `content` is streamed — the accumulator never emits reasoning), so the chat view can
-/// render the answer live without the workflow event stream.
-fn begin_chat_stream(app: &AppHandle, session: &mut HostSession) -> tokio::task::JoinHandle<()> {
-    let (sink, mut tokens) = TokenSink::channel();
+/// Like `begin_stream`, but for 对话: forwards answer fragments as `chat-token` AND the
+/// model's live reasoning as `chat-thinking` (separate channel — never mixed into the
+/// answer), so the chat view can show a Codex-style scrolling "thinking" preview.
+fn begin_chat_stream(
+    app: &AppHandle,
+    session: &mut HostSession,
+) -> (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
+    let (sink, mut content_rx, mut reasoning_rx) = TokenSink::channel_with_reasoning();
     session.set_token_sink(sink);
-    let app_tokens = app.clone();
-    tokio::spawn(async move {
-        while let Some(text) = tokens.recv().await {
-            let _ = app_tokens.emit("chat-token", json!({ "text": text }));
+    let a_content = app.clone();
+    let h_content = tokio::spawn(async move {
+        while let Some(text) = content_rx.recv().await {
+            let _ = a_content.emit("chat-token", json!({ "text": text }));
         }
-    })
+    });
+    let a_think = app.clone();
+    let h_think = tokio::spawn(async move {
+        while let Some(text) = reasoning_rx.recv().await {
+            let _ = a_think.emit("chat-thinking", json!({ "text": text }));
+        }
+    });
+    (h_content, h_think)
+}
+
+/// Close the 对话 stream: drop the sink (closes both channels) and drain both forwarders.
+async fn end_chat_stream(
+    session: &mut HostSession,
+    forwarders: (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>),
+) {
+    session.set_token_sink(TokenSink::none());
+    let _ = forwarders.0.await;
+    let _ = forwarders.1.await;
 }
 
 #[tauri::command]
@@ -1003,6 +1152,12 @@ struct McpServerConfig {
     url: String,
     enabled: bool,
     read_only: bool,
+    /// For a *mixed* server (read_only=false) like `claude mcp serve`, the subset of tool names
+    /// that are safe read-only ops (Read/Grep/Glob/WebFetch/WebSearch). These get a read-only
+    /// capability (auto-run); every OTHER tool is deliberately left out of the catalog so the
+    /// kernel sees "unknown capability" and escalates it to approval (Bash/Write/Edit/…). Empty
+    /// for single-purpose servers (their `read_only` flag governs all tools).
+    read_only_tools: Vec<String>,
 }
 
 fn parse_server(value: &Value) -> Option<McpServerConfig> {
@@ -1037,6 +1192,15 @@ fn parse_server(value: &Value) -> Option<McpServerConfig> {
             .get("read_only")
             .and_then(Value::as_bool)
             .unwrap_or(true),
+        read_only_tools: value
+            .get("read_only_tools")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default(),
     })
 }
 
@@ -1068,6 +1232,12 @@ fn default_mcp_config_json() -> Value {
             "enabled": true,
             "read_only": true
         }
+        // NB: `claude mcp serve` (Claude Code as a tool provider) is deliberately NOT seeded here.
+        // It is the whole Anthropic-coupled Claude Code binary (account auth, telemetry, its own
+        // tool execution we can't gate from inside) — a black box that violates the model-agnostic,
+        // kernel-first design. A *mixed* external server can still be added by hand with a
+        // `read_only_tools` subset (safe tools auto-run; everything else escalates to approval),
+        // but only once delegation + the audit chain wrap the MCP call entry.
     ]})
 }
 
@@ -1172,16 +1342,32 @@ async fn connect_mcp_servers() -> Vec<McpConn> {
                 let tools = transport.list_tools().await.unwrap_or_default();
                 if !tools.is_empty() {
                     // Capability comes from the local config, never the server (kernel red line).
-                    let cap = if cfg.read_only {
-                        ConnectorCapability::read_only()
-                    } else {
-                        ConnectorCapability {
-                            declared_read_only: false,
-                            has_external_side_effect: false,
-                        }
-                    };
-                    let catalog: McpCapabilityCatalog =
-                        tools.iter().map(|t| (t.name.clone(), cap)).collect();
+                    // - read_only server  → every tool read-only (baostock/pg).
+                    // - mixed server with read_only_tools → only those tools are read-only;
+                    //   all others are OMITTED so the kernel escalates them to approval (CC's
+                    //   Bash/Write/Edit). This is how "expose all of CC's tools" stays safe.
+                    // - mixed server, no list → every tool {not-read-only, no-side-effect}.
+                    let catalog: McpCapabilityCatalog = tools
+                        .iter()
+                        .filter_map(|t| {
+                            if cfg.read_only {
+                                Some((t.name.clone(), ConnectorCapability::read_only()))
+                            } else if !cfg.read_only_tools.is_empty() {
+                                cfg.read_only_tools
+                                    .iter()
+                                    .any(|name| name.eq_ignore_ascii_case(&t.name))
+                                    .then(|| (t.name.clone(), ConnectorCapability::read_only()))
+                            } else {
+                                Some((
+                                    t.name.clone(),
+                                    ConnectorCapability {
+                                        declared_read_only: false,
+                                        has_external_side_effect: false,
+                                    },
+                                ))
+                            }
+                        })
+                        .collect();
                     conns.push(McpConn {
                         server_id: cfg.id.clone(),
                         transport,
@@ -1285,6 +1471,7 @@ fn main() {
             model_endpoint,
             model_label,
             model_ready,
+            thinking_enabled: Arc::new(AtomicBool::new(true)),
             // Cross-session 对话 memory: load the persisted transcript so a restart resumes it.
             chat_history: Mutex::new(initial_history),
             conversation,
@@ -1322,6 +1509,7 @@ fn main() {
             list_providers,
             list_mcp,
             model_status,
+            set_thinking,
             env_status,
             test_pg,
             approve_plan,

@@ -27,6 +27,7 @@ pub mod composite;
 pub mod config;
 pub mod control;
 pub mod conversation;
+pub mod kernel;
 pub mod decompose;
 pub mod dispatch;
 pub mod intent;
@@ -90,6 +91,7 @@ pub use conversation::{
 pub use decompose::{SubTask, assemble_report, decompose_task, structural_split};
 pub use control::{BudgetLedger, TaskControl, Termination};
 pub use intent::{CapabilityAxis, IntentSignal};
+pub use kernel::{KernelController, RetrieveGate, ResultTransition, StepResult, ToolError};
 pub use dispatch::{Dispatch, ToolExecutor, ToolRegistry, ToolSpec, dispatch_tool_call};
 pub use egress_guard::{EgressDecision, SecretFinding, screen as screen_egress};
 pub use injection_guard::{InjectionFinding, frame_untrusted, scan_injection};

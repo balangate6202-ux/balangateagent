@@ -12,6 +12,7 @@ autonomy-pack = []
 collaboration-pack = []
 
 [dependencies]
+agent-contracts = { path = "../agent-contracts" }
 agent-core = { path = "../agent-core" }
 n8n-client = { path = "../n8n-client", optional = true }
 secret-store = { path = "../secret-store" }

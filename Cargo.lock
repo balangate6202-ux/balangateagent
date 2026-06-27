@@ -3,9 +3,17 @@
 version = 4
 
 [[package]]
+name = "agent-contracts"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "agent-core"
 version = "0.1.0"
 dependencies = [
+ "agent-contracts",
  "serde",
  "serde_json",
  "thiserror",
@@ -27,6 +35,7 @@ dependencies = [
 name = "agent-runtime"
 version = "0.1.0"
 dependencies = [
+ "agent-contracts",
  "agent-core",
  "anyhow",
  "n8n-client",

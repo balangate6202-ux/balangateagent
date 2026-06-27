@@ -122,24 +122,9 @@ pub fn reclassify_with_audit(
     Ok((updated, audit))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum RiskLevel {
-    L0,
-    L1,
-    L2,
-    L3,
-}
-
-impl RiskLevel {
-    pub const fn as_u8(self) -> u8 {
-        match self {
-            Self::L0 => 0,
-            Self::L1 => 1,
-            Self::L2 => 2,
-            Self::L3 => 3,
-        }
-    }
-}
+// RiskLevel 的规范定义(含 as_u8 inherent impl)已下沉到 agent-contracts 叶子 crate
+// (见 plan:Crate/dependency structure),此处 re-export 以保持 SP1 既有代码不变。
+pub use agent_contracts::RiskLevel;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolInvocation {

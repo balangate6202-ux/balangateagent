@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/agent-contracts",
     "crates/agent-core",
     "crates/agent-host",
     "crates/agent-runtime",

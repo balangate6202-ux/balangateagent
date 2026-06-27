@@ -1,16 +1,11 @@
 //! 契约①:模型在【粗能力轴】上声明意图。轴是 Kernel 暴露给模型的唯一能力词表——
 //! 故意不是具体 tool、不是 risk 等级;细粒度由 Kernel 私有裁决(见 spec C.1)。
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
-/// 暴露给模型声明意图的粗能力轴。受控枚举:序列化名固定,模型不能自造标签。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum CapabilityAxis {
-    Read,
-    Write,
-    Network,
-    Compute,
-}
+// CapabilityAxis 的规范定义已下沉到 agent-contracts 叶子 crate(见 plan:Crate/dependency
+// structure),此处 re-export 以保持 SP1 既有代码不变。
+pub use agent_contracts::CapabilityAxis;
 
 /// 模型在意图步产出的结构化信号(纯请求/内容,Kernel 处置)。
 #[derive(Clone, Debug, Deserialize)]

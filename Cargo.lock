@@ -24,9 +24,14 @@ dependencies = [
 name = "agent-host"
 version = "0.1.0"
 dependencies = [
+ "agent-contracts",
  "agent-core",
  "agent-runtime",
  "anyhow",
+ "async-trait",
+ "chrono",
+ "interpreter-protocol",
+ "interpreter-runtime",
  "serde_json",
  "tokio",
 ]

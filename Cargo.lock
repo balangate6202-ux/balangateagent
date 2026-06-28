@@ -749,6 +749,7 @@ dependencies = [
  "blake3",
  "chrono",
  "interpreter-protocol",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",

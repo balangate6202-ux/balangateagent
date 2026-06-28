@@ -19,4 +19,5 @@ pub mod binder;
 pub mod compiler;
 pub mod policy;
 pub mod resolver;
+pub mod store;
 pub mod validate;

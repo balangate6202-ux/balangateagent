@@ -16,6 +16,9 @@ serde_json = "1"
 chrono = { version = "0.4", features = ["serde"] }
 blake3 = "1"
 async-trait = "0.1"
+# bundled = SQLite compiled from C source (same as agent-runtime's tool_index);
+# backs the crash-safe SqliteRunStore WAL (contract A8).
+rusqlite = { version = "0.31", features = ["bundled"] }
 tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
 
 [dev-dependencies]

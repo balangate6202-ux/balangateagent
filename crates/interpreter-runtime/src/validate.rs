@@ -76,6 +76,25 @@ impl GraphValidator for StructureValidator {
                 return Err(GraphError::SemanticWithSideEffect(node.id.clone()));
             }
 
+            // 2b. Reserved-key guard (defense-in-depth): a binding's `as_param` must
+            //     not start with `__`. The Semantic executor stashes reserved
+            //     execution metadata (`__output_schema`/`__input_trust`/
+            //     `__input_taint`/`__param_trust`) under `__`-prefixed keys in
+            //     `normalized_args`; a user binding to such a name could shadow or
+            //     forge that metadata. Reject at structure validation, before any run.
+            for binding in &node.inputs {
+                if binding.as_param.starts_with("__") {
+                    return Err(GraphError::DanglingBinding {
+                        node_id: node.id.clone(),
+                        detail: format!(
+                            "reserved parameter name: `as_param` may not start with '__' \
+                             (got '{}')",
+                            binding.as_param
+                        ),
+                    });
+                }
+            }
+
             // 3. Every Node-sourced input must reference an existing node.
             for dep in node_deps(node) {
                 if !by_id.contains_key(dep.upstream_id) {
@@ -325,6 +344,47 @@ mod tests {
             .validate_structure(&graph(vec![b]), &features_v1())
             .unwrap_err();
         assert!(matches!(err, GraphError::DanglingBinding { .. }));
+    }
+
+    #[test]
+    fn reserved_double_underscore_as_param_is_rejected() {
+        // A binding whose `as_param` starts with `__` could shadow/forge the
+        // executor's reserved metadata keys → rejected at structure validation.
+        let mut n = node("a");
+        n.inputs = vec![InputBinding {
+            source: InputSource::Task {
+                json_pointer: "/x".into(),
+            },
+            as_param: "__output_schema".into(),
+            required: true,
+            default: None,
+        }];
+        let err = StructureValidator
+            .validate_structure(&graph(vec![n]), &features_v1())
+            .unwrap_err();
+        match err {
+            GraphError::DanglingBinding { detail, .. } => {
+                assert!(detail.contains("reserved parameter name"), "detail: {detail}");
+            }
+            other => panic!("expected DanglingBinding, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn normal_as_param_is_accepted() {
+        // A non-reserved param name passes the reserved-key guard.
+        let mut n = node("a");
+        n.inputs = vec![InputBinding {
+            source: InputSource::Task {
+                json_pointer: "/x".into(),
+            },
+            as_param: "symbol".into(),
+            required: true,
+            default: None,
+        }];
+        assert!(StructureValidator
+            .validate_structure(&graph(vec![n]), &features_v1())
+            .is_ok());
     }
 
     #[test]

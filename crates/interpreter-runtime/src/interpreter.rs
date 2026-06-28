@@ -46,7 +46,7 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 
-use interpreter_protocol::approval::HumanRequest;
+use interpreter_protocol::approval::{ApprovalReceipt, HumanRequest};
 use interpreter_protocol::budget::{BudgetDelta, BudgetLedger, Termination};
 use interpreter_protocol::data::DataEnvelope;
 use interpreter_protocol::graph::{
@@ -69,7 +69,7 @@ use interpreter_protocol::traits::{
     RunStore, SkillCompiler, StoreError, TaskSpec,
 };
 
-use crate::approval::ApprovalAuthority;
+use crate::approval::{gate_admits, ApprovalAuthority};
 use crate::compiler::DefaultSkillCompiler;
 use crate::evaluator::DefaultEvaluator;
 use crate::executor::{DefaultNodeExecutor, ModelHost, ToolHost};
@@ -101,8 +101,7 @@ pub struct Spine<T: ToolHost, M: ModelHost> {
     store: SqliteRunStore<LocalKeyProtector>,
     executor: DefaultNodeExecutor<T, M>,
     evaluator: DefaultEvaluator,
-    /// Approval authority — used by the resume approval gate (commit 2).
-    #[allow(dead_code)]
+    /// Approval authority — verifies signed receipts in the resume approval gate.
     authority: ApprovalAuthority,
     features: RuntimeFeatures,
     locks: LockTable,
@@ -797,10 +796,12 @@ impl<T: ToolHost + Send + Sync, M: ModelHost + Send + Sync> Interpreter for Spin
             )));
         }
 
-        // Approval receipt path (commit 2): verify + gate_admits against the
-        // persisted subject then mark the node runnable to run its persisted
-        // prepared. Until then, resume just re-drives from the snapshot.
-        let _ = &ev;
+        // Approval receipt path: verify + gate_admits against the persisted subject,
+        // then mark the node runnable to execute its EXISTING persisted prepared
+        // (no re-prepare). A mismatched/expired receipt leaves the node suspended.
+        if let Some(receipt) = &ev.approval {
+            self.apply_approval_receipt(run_id, receipt);
+        }
 
         self.drive(run_id).await
     }
@@ -833,6 +834,29 @@ impl<T: ToolHost + Send + Sync, M: ModelHost + Send + Sync> Interpreter for Spin
             suspensions: vec![],
             pending_recoveries: vec![],
         })
+    }
+}
+
+impl<T: ToolHost, M: ModelHost> Spine<T, M> {
+    /// Verify + gate an approval receipt; on admit, flag the node so drive runs its
+    /// EXISTING persisted prepared (no re-prepare — same tool/args/grant). On
+    /// reject (bad signature / tampered subject / wrong decision / expired), leave
+    /// the node Suspended so drive re-surfaces the existing approval request.
+    fn apply_approval_receipt(&self, run_id: &str, receipt: &ApprovalReceipt) {
+        let node_id = receipt.subject.node_id.clone();
+        // Load the persisted prepared for this node — its `approval_subject` is the
+        // authoritative subject the user signed over (persisted at suspend time).
+        let Ok(Some(prepared)) = self.store.load_prepared(run_id, &node_id) else {
+            return;
+        };
+        let Some(persisted_subject) = prepared.approval_subject.clone() else {
+            return;
+        };
+        if gate_admits(&self.authority, receipt, &persisted_subject) {
+            // Admitted: mark runnable; drive loads + runs the persisted prepared.
+            self.store.mark_node_approved(run_id, &node_id).ok();
+        }
+        // Not admitted → node stays Suspended (re-request).
     }
 }
 
@@ -967,15 +991,16 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
 
+    use interpreter_protocol::approval::ApprovalDecision;
     use interpreter_protocol::graph::NodeKind;
     use interpreter_protocol::trace::TraceEvent;
 
     use crate::store::SqliteRunStore;
     use crate::test_support::{
-        all_allow_parties, budget, det_node_from_node, det_node_from_task, fixed_now,
-        in_memory_store, permissive_ctx, program, test_authority, trusted_provenance,
-        FlakyToolHost, StubCatalog, StubSecretMaterializer, StubSecretResolver, TestModelHost,
-        TestToolHost,
+        all_allow_parties, budget, cleanup, det_node_from_node, det_node_from_task, fixed_now,
+        in_memory_store, irreversible_node, permissive_ctx, program, temp_db_path, test_authority,
+        trusted_provenance, FlakyToolHost, StubCatalog, StubSecretMaterializer, StubSecretResolver,
+        TestModelHost, TestToolHost,
     };
     use crate::compiler::DefaultSkillCompiler;
     use crate::evaluator::DefaultEvaluator;
@@ -1109,6 +1134,79 @@ mod tests {
         // node is already Done, so invoke must NOT run again.
         let s2 = spine.start(req).await;
         assert_eq!(s2, QuiescentRunStatus::Completed);
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    // -------------------------------------------------------------------
+    // Approval suspend → resume runs the PERSISTED prepared (no re-prepare),
+    // and a mismatched receipt is rejected.
+    // -------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn approval_suspend_then_resume_runs_persisted_prepared() {
+        let store = in_memory_store();
+        let tools = TestToolHost::new();
+        let count = tools.invoke_count.clone();
+        let spine = spine_with(store, tools, 10);
+        // An Irreversible node floors to RequireApproval (all-Allow parties).
+        let prog = program("skill.appr", vec![irreversible_node("a")]);
+        spine.register_program(prog);
+
+        let status = spine
+            .start(run_request("run-ap", "skill.appr", serde_json::json!({"symbol": "X"})))
+            .await;
+        // Suspended for approval — no side effect yet.
+        let requests = match status {
+            QuiescentRunStatus::WaitingForHuman { requests } => requests,
+            other => panic!("expected WaitingForHuman, got {other:?}"),
+        };
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let approval_id = match &requests[0] {
+            HumanRequest::Approval { approval_id, .. } => approval_id.clone(),
+            other => panic!("expected Approval, got {other:?}"),
+        };
+        assert!(!approval_id.is_empty());
+
+        // Load the persisted prepared's subject (the exact thing the user signs).
+        let prepared = spine.store().load_prepared("run-ap", "a").unwrap().unwrap();
+        let subject = prepared.approval_subject.clone().unwrap();
+
+        // --- mismatched receipt: tamper the args hash → NOT admitted ---
+        let mut bad_subject = subject.clone();
+        bad_subject.normalized_args_hash = "TAMPERED".into();
+        let bad_receipt = test_authority()
+            .sign(bad_subject, ApprovalDecision::Approved, "mallory")
+            .unwrap();
+        let still_waiting = spine
+            .resume(
+                "run-ap",
+                ExternalEvent {
+                    approval: Some(bad_receipt),
+                    human_decision: None,
+                },
+            )
+            .await;
+        assert!(matches!(
+            still_waiting,
+            QuiescentRunStatus::WaitingForHuman { .. }
+        ));
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // --- correct receipt over the EXACT persisted subject → admitted ---
+        let good_receipt = test_authority()
+            .sign(subject, ApprovalDecision::Approved, "alice")
+            .unwrap();
+        let done = spine
+            .resume(
+                "run-ap",
+                ExternalEvent {
+                    approval: Some(good_receipt),
+                    human_decision: None,
+                },
+            )
+            .await;
+        assert_eq!(done, QuiescentRunStatus::Completed);
+        // The persisted prepared executed exactly once (no re-prepare double-run).
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
@@ -1263,4 +1361,58 @@ mod tests {
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), before);
     }
 
+    // -------------------------------------------------------------------
+    // Crash-then-resume: drive partway (approval suspend), drop the Spine,
+    // reopen the file-backed store, resume → continues from the snapshot.
+    // -------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn crash_then_resume_continues_from_snapshot() {
+        let path = temp_db_path("crash");
+        let path_str = path.to_string_lossy().to_string();
+
+        // Phase 1: start → suspend for approval, then DROP the spine (and store).
+        let subject;
+        {
+            let store = SqliteRunStore::open(&path_str, LocalKeyProtector::dev()).unwrap();
+            let spine = spine_with(store, TestToolHost::new(), 10);
+            spine.register_program(program("skill.appr", vec![irreversible_node("a")]));
+            let status = spine
+                .start(run_request("run-x", "skill.appr", serde_json::json!({"symbol": "X"})))
+                .await;
+            assert!(matches!(status, QuiescentRunStatus::WaitingForHuman { .. }));
+            subject = spine
+                .store()
+                .load_prepared("run-x", "a")
+                .unwrap()
+                .unwrap()
+                .approval_subject
+                .unwrap();
+        } // spine + store dropped here (the "crash").
+
+        // Phase 2: REOPEN the store, build a FRESH spine, resume with a good receipt.
+        {
+            let store = SqliteRunStore::open(&path_str, LocalKeyProtector::dev()).unwrap();
+            let tools = TestToolHost::new();
+            let count = tools.invoke_count.clone();
+            let spine = spine_with(store, tools, 10);
+            // resume never recompiles → the fresh spine does NOT need the program;
+            // context is rebuilt purely from the persisted snapshot + prepared.
+            let receipt = test_authority()
+                .sign(subject, ApprovalDecision::Approved, "alice")
+                .unwrap();
+            let done = spine
+                .resume(
+                    "run-x",
+                    ExternalEvent {
+                        approval: Some(receipt),
+                        human_decision: None,
+                    },
+                )
+                .await;
+            assert_eq!(done, QuiescentRunStatus::Completed);
+            assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+        cleanup(&path);
+    }
 }

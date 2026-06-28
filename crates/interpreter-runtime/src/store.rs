@@ -797,3 +797,497 @@ fn invocation_id_of(prepared: &PreparedInvocation) -> Result<String, StoreError>
     interpreter_protocol::hash::canonical_hash(&prepared.identity)
         .map_err(|e| StoreError::Io(format!("canonical_hash: {e:?}")))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use interpreter_protocol::approval::{
+        EffectivePolicyDecision, HumanRequest, PolicyDecision, PolicySources,
+    };
+    use interpreter_protocol::budget::BudgetDelta;
+    use interpreter_protocol::invocation::{
+        ExecutionReceipt, ExecutorIdentity, ExecutorTarget, InvocationIdentity, NodeOutcome,
+        PreparedInvocation, ToolIdentity,
+    };
+    use interpreter_protocol::traits::{CapabilityGrant, GrantEvidence};
+
+    // ---- builders -------------------------------------------------------
+
+    /// A unique temp-file DB path under the OS temp dir (closed file handles +
+    /// WAL siblings are what the crash tests reopen). Uses nanos + a counter so
+    /// parallel tests never collide.
+    fn temp_db_path(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("sp_a_store_{tag}_{nanos}_{n}.sqlite"));
+        dir
+    }
+
+    /// Remove a temp DB and its WAL/SHM siblings.
+    fn cleanup(path: &std::path::Path) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    fn budget(step: u32) -> BudgetLedger {
+        BudgetLedger {
+            step,
+            retrieval: 5,
+            retry: 5,
+            replan: 5,
+        }
+    }
+
+    fn no_delta() -> BudgetDelta {
+        BudgetDelta {
+            step: 0,
+            retrieval: 0,
+            retry: 0,
+            replan: 0,
+        }
+    }
+
+    /// A `PreparedInvocation` whose `normalized_args` carry a known plaintext
+    /// secret string so the seal test can assert it is absent from disk bytes.
+    fn prepared(node_id: &str, tool_id: &str, secret_arg: &str) -> PreparedInvocation {
+        let identity = InvocationIdentity {
+            run_id: "run-1".into(),
+            graph_revision: 1,
+            node_id: node_id.into(),
+            execution_generation: 0,
+        };
+        let grant = CapabilityGrant {
+            target: ExecutorTarget::Tool(ToolIdentity {
+                id: tool_id.into(),
+                version: "1".into(),
+            }),
+            axes: vec![],
+            evidence: GrantEvidence {
+                system_hash: "s".into(),
+                tenant_hash: "t".into(),
+                user_hash: "u".into(),
+                skill_hash: "k".into(),
+                delegation_hash: "d".into(),
+                environment_hash: "e".into(),
+            },
+        };
+        PreparedInvocation {
+            identity,
+            executor: ExecutorTarget::Tool(ToolIdentity {
+                id: tool_id.into(),
+                version: "1".into(),
+            }),
+            normalized_args: serde_json::json!({ "api_key": secret_arg }),
+            normalized_args_hash: "argsh".into(),
+            grant,
+            capability_grant_hash: "granth".into(),
+            policy_decision: EffectivePolicyDecision {
+                sources: PolicySources {
+                    skill: PolicyDecision::Allow,
+                    system: PolicyDecision::Allow,
+                    tenant: PolicyDecision::Allow,
+                    user: PolicyDecision::Allow,
+                    tool: PolicyDecision::Allow,
+                    environment: PolicyDecision::Allow,
+                    taint: PolicyDecision::Allow,
+                },
+                final_decision: PolicyDecision::Allow,
+                effective_approval: None,
+            },
+            policy_hash: "polh".into(),
+            resolved_resource_claims: vec![],
+            idempotency_key: Some("idem".into()),
+            approval_subject: None,
+            prepared_at: chrono::Utc::now(),
+            expires_at: chrono::Utc::now() + chrono::Duration::seconds(60),
+            policy_epoch: 0,
+            authority_epoch: 0,
+            prepared_hash: "preph".into(),
+        }
+    }
+
+    fn receipt_for(prep: &PreparedInvocation) -> ExecutionReceipt {
+        ExecutionReceipt {
+            invocation_id: invocation_id_of(prep).unwrap(),
+            executor: ExecutorIdentity::Tool {
+                id: "tool.x".into(),
+                version: "1".into(),
+            },
+            attempt: 0,
+            idempotency_key: prep.idempotency_key.clone(),
+            effect_state: EffectState::Committed,
+            outcome: NodeOutcome::Success(sample_envelope()),
+            sub: None,
+        }
+    }
+
+    fn sample_envelope() -> interpreter_protocol::data::DataEnvelope {
+        use interpreter_protocol::data::{DataEnvelope, TrustLevel};
+        DataEnvelope {
+            value: serde_json::json!({"ok": true}),
+            provenance: vec![],
+            trust: TrustLevel::Trusted,
+            taint: vec![],
+            content_hash: "ch".into(),
+            schema_id: None,
+        }
+    }
+
+    /// Count trace rows whose decoded event matches a predicate.
+    fn count_events<F: Fn(&TraceEvent) -> bool>(
+        store: &SqliteRunStore<LocalKeyProtector>,
+        run_id: &str,
+        pred: F,
+    ) -> usize {
+        let conn = store.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT payload FROM trace WHERE run_id = ?1 ORDER BY commit_seq")
+            .unwrap();
+        let rows = stmt
+            .query_map([run_id], |row| row.get::<_, String>(0))
+            .unwrap();
+        let mut n = 0;
+        for row in rows {
+            let event: TraceEvent = serde_json::from_str(&row.unwrap()).unwrap();
+            if pred(&event) {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    // ---- commit_invocation_start ---------------------------------------
+
+    #[test]
+    fn start_decrements_step_exactly_once_and_persists_prepared_and_started() {
+        let store = SqliteRunStore::open_in_memory(LocalKeyProtector::dev()).unwrap();
+        store.seed_budget("run-1", budget(3)).unwrap();
+        let prep = prepared("n1", "tool.write", "SECRET-XYZ");
+
+        store.commit_invocation_start("run-1", &prep).unwrap();
+
+        // Step decremented by exactly one.
+        assert_eq!(store.read_budget("run-1").unwrap().step, 2);
+        // Node → Running.
+        let snap = store.snapshot("run-1").unwrap();
+        assert_eq!(snap.node_states.get("n1"), Some(&NodeState::Running));
+        // Exactly one Started.
+        let started = count_events(&store, "run-1", |e| {
+            matches!(e, TraceEvent::InvocationStarted { .. })
+        });
+        assert_eq!(started, 1);
+        // Prepared is loadable.
+        let loaded = store.load_prepared("run-1", "n1").unwrap().unwrap();
+        assert_eq!(loaded, prep);
+    }
+
+    #[test]
+    fn start_with_zero_step_errs_without_decrement_or_started() {
+        let store = SqliteRunStore::open_in_memory(LocalKeyProtector::dev()).unwrap();
+        store.seed_budget("run-1", budget(0)).unwrap();
+        let prep = prepared("n1", "tool.write", "SECRET");
+
+        let err = store.commit_invocation_start("run-1", &prep).unwrap_err();
+        assert_eq!(err, StoreError::StepExhausted);
+        // No decrement (still 0), no Started, no prepared row, node not Running.
+        assert_eq!(store.read_budget("run-1").unwrap().step, 0);
+        let started = count_events(&store, "run-1", |e| {
+            matches!(e, TraceEvent::InvocationStarted { .. })
+        });
+        assert_eq!(started, 0);
+        assert!(store.load_prepared("run-1", "n1").unwrap().is_none());
+        let snap = store.snapshot("run-1").unwrap();
+        assert_eq!(snap.node_states.get("n1"), None);
+    }
+
+    // ---- file-based crash window ---------------------------------------
+
+    #[test]
+    fn crash_after_start_irreversible_recovers_unknown_pure_none() {
+        let path = temp_db_path("crash_start");
+        let path_str = path.to_str().unwrap().to_string();
+        let prep = prepared("nwrite", "tool.transfer", "ACCOUNT-1");
+        let invocation_id;
+        {
+            // Real on-disk WAL store.
+            let store = SqliteRunStore::open(&path_str, LocalKeyProtector::dev()).unwrap();
+            store.seed_budget("run-1", budget(3)).unwrap();
+            store.commit_invocation_start("run-1", &prep).unwrap();
+            invocation_id = invocation_id_of(&prep).unwrap();
+            // DROP the store/conn — simulate a crash with NO commit_invocation_result.
+        }
+        // Reopen the SAME file.
+        let store2 = SqliteRunStore::open(&path_str, LocalKeyProtector::dev()).unwrap();
+        // Irreversible write node with Started but no Finished = Unknown.
+        let st = store2
+            .recover_effect_state("run-1", &invocation_id, SideEffectClass::Irreversible)
+            .unwrap();
+        assert_eq!(st, EffectState::Unknown);
+        // Pure node = None regardless.
+        let pure = store2
+            .recover_effect_state("run-1", &invocation_id, SideEffectClass::Pure)
+            .unwrap();
+        assert_eq!(pure, EffectState::None);
+        // Prepared survived the crash (loadable after reopen).
+        let loaded = store2.load_prepared("run-1", "nwrite").unwrap().unwrap();
+        assert_eq!(loaded, prep);
+        cleanup(&path);
+    }
+
+    // ---- commit_invocation_result --------------------------------------
+
+    #[test]
+    fn result_writes_finished_and_decision_and_state_atomically_after_reopen() {
+        let path = temp_db_path("result");
+        let path_str = path.to_str().unwrap().to_string();
+        let prep = prepared("n1", "tool.write", "SECRET");
+        let rcpt = receipt_for(&prep);
+        {
+            let store = SqliteRunStore::open(&path_str, LocalKeyProtector::dev()).unwrap();
+            store.seed_budget("run-1", budget(3)).unwrap();
+            store.commit_invocation_start("run-1", &prep).unwrap();
+            store
+                .commit_invocation_result(
+                    "run-1",
+                    "n1",
+                    &rcpt,
+                    DecisionKind::Pass,
+                    NodeState::Done,
+                    &BudgetDelta {
+                        step: 0,
+                        retrieval: 1,
+                        retry: 0,
+                        replan: 0,
+                    },
+                )
+                .unwrap();
+        }
+        let store2 = SqliteRunStore::open(&path_str, LocalKeyProtector::dev()).unwrap();
+        // All three present together.
+        let finished = count_events(&store2, "run-1", |e| {
+            matches!(e, TraceEvent::InvocationFinished(_))
+        });
+        let decision = count_events(&store2, "run-1", |e| {
+            matches!(e, TraceEvent::Decision(DecisionKind::Pass))
+        });
+        assert_eq!(finished, 1, "Finished present");
+        assert_eq!(decision, 1, "Decision present in SAME tx");
+        let snap = store2.snapshot("run-1").unwrap();
+        assert_eq!(snap.node_states.get("n1"), Some(&NodeState::Done));
+        // Budget delta applied (retrieval 5 -> 4); step untouched by result delta.
+        assert_eq!(snap.budget.retrieval, 4);
+        cleanup(&path);
+    }
+
+    // ---- commit_recovery_transition ------------------------------------
+
+    #[test]
+    fn recovery_transition_atomic_planned_and_budget_survive_reopen() {
+        let path = temp_db_path("recovery");
+        let path_str = path.to_str().unwrap().to_string();
+        let action = RecoveryAction::QueryInvocationStatus {
+            invocation_id: "inv-1".into(),
+        };
+        {
+            let store = SqliteRunStore::open(&path_str, LocalKeyProtector::dev()).unwrap();
+            store.seed_budget("run-1", budget(3)).unwrap();
+            store
+                .commit_recovery_transition(
+                    "run-1",
+                    "n1",
+                    &action,
+                    &BudgetDelta {
+                        step: 0,
+                        retrieval: 0,
+                        retry: 1,
+                        replan: 0,
+                    },
+                    NodeState::Suspended,
+                    None,
+                    DecisionKind::NeedsRecovery,
+                    "rec-1",
+                )
+                .unwrap();
+            // crash: drop store with no further progress.
+        }
+        let store2 = SqliteRunStore::open(&path_str, LocalKeyProtector::dev()).unwrap();
+        let snap = store2.snapshot("run-1").unwrap();
+        // Planned recovery survives reopen → caller re-dispatches.
+        assert_eq!(snap.pending_recoveries.len(), 1);
+        let pr = &snap.pending_recoveries[0];
+        assert_eq!(pr.recovery_id, "rec-1");
+        assert_eq!(pr.state, RecoveryDispatchState::Planned);
+        assert_eq!(pr.action, action);
+        // Budget delta reflected (retry 5 -> 4) — no "spent but no record".
+        assert_eq!(snap.budget.retry, 4);
+        assert_eq!(snap.node_states.get("n1"), Some(&NodeState::Suspended));
+        cleanup(&path);
+    }
+
+    #[test]
+    fn recovery_transition_with_human_records_suspension() {
+        let store = SqliteRunStore::open_in_memory(LocalKeyProtector::dev()).unwrap();
+        store.seed_budget("run-1", budget(3)).unwrap();
+        let human = HumanRequest::Decision {
+            invocation_id: "inv-1".into(),
+            reason: "needs human".into(),
+        };
+        store
+            .commit_recovery_transition(
+                "run-1",
+                "n1",
+                &RecoveryAction::RequestHumanDecision {
+                    reason: "x".into(),
+                },
+                &no_delta(),
+                NodeState::Suspended,
+                Some(&human),
+                DecisionKind::NeedsRecovery,
+                "rec-h",
+            )
+            .unwrap();
+        let snap = store.snapshot("run-1").unwrap();
+        assert_eq!(snap.suspensions, vec!["n1".to_string()]);
+    }
+
+    #[test]
+    fn set_recovery_state_updates_planned_to_started() {
+        let store = SqliteRunStore::open_in_memory(LocalKeyProtector::dev()).unwrap();
+        store.seed_budget("run-1", budget(3)).unwrap();
+        store
+            .commit_recovery_transition(
+                "run-1",
+                "n1",
+                &RecoveryAction::Reretrieve,
+                &no_delta(),
+                NodeState::Running,
+                None,
+                DecisionKind::NeedsRecovery,
+                "rec-1",
+            )
+            .unwrap();
+        store
+            .set_recovery_state("run-1", "rec-1", RecoveryDispatchState::Started)
+            .unwrap();
+        let snap = store.snapshot("run-1").unwrap();
+        assert_eq!(
+            snap.pending_recoveries[0].state,
+            RecoveryDispatchState::Started
+        );
+        // Unknown recovery id → NotFound.
+        assert!(matches!(
+            store.set_recovery_state("run-1", "nope", RecoveryDispatchState::Started),
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
+    // ---- snapshot round-trip -------------------------------------------
+
+    #[test]
+    fn snapshot_round_trips_states_budget_recoveries_suspensions() {
+        let store = SqliteRunStore::open_in_memory(LocalKeyProtector::dev()).unwrap();
+        store.seed_budget("run-1", budget(7)).unwrap();
+        let prep = prepared("n1", "tool.write", "SECRET");
+        store.commit_invocation_start("run-1", &prep).unwrap();
+        let human = HumanRequest::Decision {
+            invocation_id: "inv".into(),
+            reason: "r".into(),
+        };
+        store
+            .commit_recovery_transition(
+                "run-1",
+                "n2",
+                &RecoveryAction::Reretrieve,
+                &no_delta(),
+                NodeState::Suspended,
+                Some(&human),
+                DecisionKind::NeedsRecovery,
+                "rec-1",
+            )
+            .unwrap();
+        let snap = store.snapshot("run-1").unwrap();
+        assert_eq!(snap.node_states.get("n1"), Some(&NodeState::Running));
+        assert_eq!(snap.node_states.get("n2"), Some(&NodeState::Suspended));
+        assert_eq!(snap.budget.step, 6); // start decremented one
+        assert_eq!(snap.pending_recoveries.len(), 1);
+        assert_eq!(snap.suspensions, vec!["n2".to_string()]);
+    }
+
+    // ---- A9: prepared payloads sealed on disk --------------------------
+
+    #[test]
+    fn prepared_payload_is_sealed_no_plaintext_on_disk() {
+        let store = SqliteRunStore::open_in_memory(LocalKeyProtector::dev()).unwrap();
+        store.seed_budget("run-1", budget(3)).unwrap();
+        let secret = "TOP-SECRET-API-KEY-9999";
+        let prep = prepared("n1", "tool.special-tool-id", secret);
+        store.commit_invocation_start("run-1", &prep).unwrap();
+
+        // Raw sealed bytes must NOT contain the plaintext secret or the tool id.
+        let conn = store.conn.lock().unwrap();
+        let sealed: Vec<u8> = conn
+            .query_row(
+                "SELECT sealed FROM prepared WHERE run_id = ?1 AND node_id = ?2",
+                rusqlite::params!["run-1", "n1"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(conn);
+        let hay = String::from_utf8_lossy(&sealed);
+        assert!(
+            !hay.contains(secret),
+            "secret arg leaked into sealed bytes"
+        );
+        assert!(
+            !hay.contains("tool.special-tool-id"),
+            "tool id leaked into sealed bytes"
+        );
+        // ...but load_prepared returns the correct object.
+        let loaded = store.load_prepared("run-1", "n1").unwrap().unwrap();
+        assert_eq!(loaded, prep);
+    }
+
+    // ---- per-run monotone commit_seq -----------------------------------
+
+    #[test]
+    fn commit_seq_is_monotone_per_run_and_independent_across_runs() {
+        let store = SqliteRunStore::open_in_memory(LocalKeyProtector::dev()).unwrap();
+        store.seed_budget("run-a", budget(5)).unwrap();
+        store.seed_budget("run-b", budget(5)).unwrap();
+        store
+            .commit_invocation_start("run-a", &prepared("n1", "t", "s"))
+            .unwrap();
+        store
+            .commit_invocation_start("run-a", &prepared("n2", "t", "s"))
+            .unwrap();
+        store
+            .commit_invocation_start("run-b", &prepared("n1", "t", "s"))
+            .unwrap();
+
+        let conn = store.conn.lock().unwrap();
+        let seqs_a: Vec<i64> = {
+            let mut stmt = conn
+                .prepare("SELECT commit_seq FROM trace WHERE run_id='run-a' ORDER BY commit_seq")
+                .unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        let seqs_b: Vec<i64> = {
+            let mut stmt = conn
+                .prepare("SELECT commit_seq FROM trace WHERE run_id='run-b' ORDER BY commit_seq")
+                .unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        // run-a got 0,1; run-b independently restarted at 0.
+        assert_eq!(seqs_a, vec![0, 1]);
+        assert_eq!(seqs_b, vec![0]);
+    }
+}

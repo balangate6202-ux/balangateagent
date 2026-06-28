@@ -31,11 +31,14 @@ use std::sync::Mutex;
 
 use interpreter_protocol::approval::HumanRequest;
 use interpreter_protocol::budget::{BudgetDelta, BudgetLedger};
-use interpreter_protocol::graph::NodeState;
-use interpreter_protocol::invocation::PreparedInvocation;
-use interpreter_protocol::recovery::{RecoveryAction, RecoveryDispatchState};
-use interpreter_protocol::trace::TraceEvent;
-use interpreter_protocol::traits::{EncryptedPayload, PayloadProtector, StoreError};
+use interpreter_protocol::graph::{NodeState, SideEffectClass};
+use interpreter_protocol::invocation::{EffectState, ExecutionReceipt, PreparedInvocation};
+use interpreter_protocol::recovery::{
+    PendingRecovery, RecoveryAction, RecoveryDispatchState,
+};
+use interpreter_protocol::run::RunSnapshot;
+use interpreter_protocol::trace::{DecisionKind, TraceEvent};
+use interpreter_protocol::traits::{EncryptedPayload, PayloadProtector, RunStore, StoreError};
 
 use rusqlite::{Connection, OptionalExtension};
 
@@ -492,3 +495,305 @@ fn seal_prepared_tx<P: PayloadProtector>(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// RunStore impl — every state-changing method is ONE transaction (contract A8)
+// ---------------------------------------------------------------------------
+
+impl<P: PayloadProtector> RunStore for SqliteRunStore<P> {
+    fn commit_invocation_start(
+        &self,
+        run_id: &str,
+        prepared: &PreparedInvocation,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.unchecked_transaction().map_err(sql_err)?;
+        // Single budget authority: read Step; refuse WITHOUT decrement at 0.
+        let mut ledger = read_budget_tx(&tx, run_id)?;
+        if ledger.step == 0 {
+            return Err(StoreError::StepExhausted);
+        }
+        ledger.step -= 1;
+        write_budget_tx(&tx, run_id, &ledger)?;
+        // Node → Running.
+        let node_id = &prepared.identity.node_id;
+        set_node_state_tx(&tx, run_id, node_id, NodeState::Running)?;
+        // Seal + persist the prepared invocation (A9 — never plaintext).
+        seal_prepared_tx(&tx, &self.protector, run_id, node_id, prepared)?;
+        // Write-ahead the Started event. `invocation_id` = canonical_hash(identity)
+        // so it matches the receipt the executor will leave.
+        let invocation_id = invocation_id_of(prepared)?;
+        append_trace_tx(
+            &tx,
+            run_id,
+            &TraceEvent::InvocationStarted { invocation_id },
+        )?;
+        tx.commit().map_err(sql_err)?;
+        Ok(())
+    }
+
+    fn commit_invocation_result(
+        &self,
+        run_id: &str,
+        node_id: &str,
+        receipt: &ExecutionReceipt,
+        decision: DecisionKind,
+        new_state: NodeState,
+        budget: &BudgetDelta,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.unchecked_transaction().map_err(sql_err)?;
+        // Finished AND Decision in the SAME tx — closes the v1 split-crash gap.
+        append_trace_tx(&tx, run_id, &TraceEvent::InvocationFinished(receipt.clone()))?;
+        append_trace_tx(&tx, run_id, &TraceEvent::Decision(decision))?;
+        set_node_state_tx(&tx, run_id, node_id, new_state)?;
+        consume_budget(&tx, run_id, budget)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(())
+    }
+
+    fn commit_recovery_transition(
+        &self,
+        run_id: &str,
+        node_id: &str,
+        action: &RecoveryAction,
+        budget: &BudgetDelta,
+        new_state: NodeState,
+        human: Option<&HumanRequest>,
+        decision: DecisionKind,
+        recovery_id: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.unchecked_transaction().map_err(sql_err)?;
+        // Budget delta + Planned recovery + node state + optional human + Decision,
+        // all atomic: a crash after this leaves a re-dispatchable Planned recovery
+        // AND the matching budget spend (never one without the other).
+        consume_budget(&tx, run_id, budget)?;
+        upsert_pending_recovery_tx(
+            &tx,
+            run_id,
+            recovery_id,
+            node_id,
+            action,
+            RecoveryDispatchState::Planned,
+        )?;
+        set_node_state_tx(&tx, run_id, node_id, new_state)?;
+        if let Some(req) = human {
+            upsert_human_request_tx(&tx, run_id, node_id, req)?;
+        }
+        append_trace_tx(&tx, run_id, &TraceEvent::Decision(decision))?;
+        tx.commit().map_err(sql_err)?;
+        Ok(())
+    }
+
+    fn set_recovery_state(
+        &self,
+        run_id: &str,
+        recovery_id: &str,
+        state: RecoveryDispatchState,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let state_text = serde_json::to_string(&state).map_err(json_err)?;
+        let affected = conn
+            .execute(
+                "UPDATE pending_recovery SET state = ?3 WHERE run_id = ?1 AND recovery_id = ?2",
+                rusqlite::params![run_id, recovery_id, state_text],
+            )
+            .map_err(sql_err)?;
+        if affected == 0 {
+            return Err(StoreError::NotFound(format!(
+                "pending_recovery {recovery_id} for run {run_id}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn load_prepared(
+        &self,
+        run_id: &str,
+        node_id: &str,
+    ) -> Result<Option<PreparedInvocation>, StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let sealed = conn
+            .query_row(
+                "SELECT sealed, key_id, nonce, payload_hash FROM prepared
+                 WHERE run_id = ?1 AND node_id = ?2",
+                rusqlite::params![run_id, node_id],
+                |row| {
+                    Ok(EncryptedPayload {
+                        ciphertext: row.get(0)?,
+                        key_id: row.get(1)?,
+                        nonce: row.get(2)?,
+                        payload_hash: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(sql_err)?;
+        let Some(sealed) = sealed else {
+            return Ok(None);
+        };
+        let plaintext = self
+            .protector
+            .open(&sealed)
+            .map_err(|e| StoreError::Io(format!("open: {e:?}")))?;
+        let prepared: PreparedInvocation =
+            serde_json::from_slice(&plaintext).map_err(json_err)?;
+        Ok(Some(prepared))
+    }
+
+    fn snapshot(&self, run_id: &str) -> Result<RunSnapshot, StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+
+        // Node states.
+        let mut node_states = std::collections::BTreeMap::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT node_id, state FROM node_state WHERE run_id = ?1")
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map([run_id], |row| {
+                    let node_id: String = row.get(0)?;
+                    let state_text: String = row.get(1)?;
+                    Ok((node_id, state_text))
+                })
+                .map_err(sql_err)?;
+            for row in rows {
+                let (node_id, state_text) = row.map_err(sql_err)?;
+                let state: NodeState =
+                    serde_json::from_str(&state_text).map_err(json_err)?;
+                node_states.insert(node_id, state);
+            }
+        }
+
+        // Budget (default to empty ledger if never seeded — a fresh run snapshot).
+        let budget = read_budget_tx(&conn, run_id).unwrap_or(BudgetLedger {
+            step: 0,
+            retrieval: 0,
+            retry: 0,
+            replan: 0,
+        });
+
+        // Suspensions = node ids with a persisted human request.
+        let mut suspensions = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT node_id FROM human_request WHERE run_id = ?1 ORDER BY node_id")
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map([run_id], |row| row.get::<_, String>(0))
+                .map_err(sql_err)?;
+            for row in rows {
+                suspensions.push(row.map_err(sql_err)?);
+            }
+        }
+
+        // Pending recoveries.
+        let mut pending_recoveries = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT recovery_id, parent_node_id, action, state FROM pending_recovery
+                     WHERE run_id = ?1 ORDER BY recovery_id",
+                )
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map([run_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(sql_err)?;
+            for row in rows {
+                let (recovery_id, parent_node_id, action_text, state_text) =
+                    row.map_err(sql_err)?;
+                let action: RecoveryAction =
+                    serde_json::from_str(&action_text).map_err(json_err)?;
+                let state: RecoveryDispatchState =
+                    serde_json::from_str(&state_text).map_err(json_err)?;
+                pending_recoveries.push(PendingRecovery {
+                    recovery_id,
+                    parent_node_id,
+                    action,
+                    state,
+                });
+            }
+        }
+
+        let graph_revision: i64 = conn
+            .query_row(
+                "SELECT graph_revision FROM run_meta WHERE run_id = ?1",
+                [run_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?
+            .unwrap_or(0);
+
+        Ok(RunSnapshot {
+            run_id: run_id.to_string(),
+            graph_revision: graph_revision as u32,
+            node_states,
+            budget,
+            suspensions,
+            pending_recoveries,
+        })
+    }
+
+    fn recover_effect_state(
+        &self,
+        run_id: &str,
+        invocation_id: &str,
+        se: SideEffectClass,
+    ) -> Result<EffectState, StoreError> {
+        // Pure/ReadOnly never touch real money: a missing Finished is irrelevant.
+        match se {
+            SideEffectClass::Pure | SideEffectClass::ReadOnly => return Ok(EffectState::None),
+            SideEffectClass::Reversible | SideEffectClass::Irreversible => {}
+        }
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut started = false;
+        let mut finished = false;
+        {
+            let mut stmt = conn
+                .prepare("SELECT payload FROM trace WHERE run_id = ?1 ORDER BY commit_seq")
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map([run_id], |row| row.get::<_, String>(0))
+                .map_err(sql_err)?;
+            for row in rows {
+                let payload = row.map_err(sql_err)?;
+                let event: TraceEvent = serde_json::from_str(&payload).map_err(json_err)?;
+                match event {
+                    TraceEvent::InvocationStarted { invocation_id: id }
+                        if id == invocation_id =>
+                    {
+                        started = true;
+                    }
+                    TraceEvent::InvocationFinished(receipt)
+                        if receipt.invocation_id == invocation_id =>
+                    {
+                        finished = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Started but never Finished on a write node = crash window → Unknown.
+        if started && !finished {
+            Ok(EffectState::Unknown)
+        } else {
+            Ok(EffectState::None)
+        }
+    }
+}
+
+/// `invocation_id = canonical_hash(&identity)` — the stable id shared by the
+/// Started event and the executor's receipt (so `recover_effect_state` can pair
+/// them). Mirrors `idempotency_key` derivation in `invocation.rs`.
+fn invocation_id_of(prepared: &PreparedInvocation) -> Result<String, StoreError> {
+    interpreter_protocol::hash::canonical_hash(&prepared.identity)
+        .map_err(|e| StoreError::Io(format!("canonical_hash: {e:?}")))
+}

@@ -9,7 +9,19 @@
 //!   the six-scope `ResolutionContext` builder (B3), and the protocol
 //!   `ExecutorCatalog` impl the resolver consumes.
 //!
-//! Later INT tasks add `tool_host`, `model_host`, `service`, and `cli`.
+//! - [`model_host`] (INT-3): the host-backed [`ModelHost`] over the real local
+//!   Llama model (B8 real identity + B10 health check).
+//!
+//! Later INT tasks add `service` and `cli`.
 
 pub mod catalog;
+pub mod model_host;
 pub mod tool_host;
+
+/// The host's `(policy_epoch, authority_epoch)` TOCTOU anchors. Single-machine host
+/// with a static registry/model config, so these are fixed for v1. Both the
+/// [`tool_host::HostToolHost`] and [`model_host::HostModelHost`] report THIS pair via
+/// `epochs()` so the `DefaultNodeExecutor`'s revalidate sees one consistent epoch
+/// space regardless of which backend resolved a node (a Tool node and a Model node in
+/// the same run must agree, else a Model node would spuriously fail TOCTOU).
+pub const HOST_EPOCHS: (u64, u64) = (1, 1);

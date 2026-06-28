@@ -32,6 +32,8 @@ dependencies = [
  "chrono",
  "interpreter-protocol",
  "interpreter-runtime",
+ "reqwest",
+ "serde",
  "serde_json",
  "tokio",
 ]

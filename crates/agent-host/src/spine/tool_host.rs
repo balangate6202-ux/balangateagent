@@ -30,10 +30,10 @@
 //! - `materialize_exact` is NOT part of `ToolHost` (it lives on `SecretMaterializer`,
 //!   which the `DefaultNodeExecutor` owns and calls BEFORE `invoke`). So there is no
 //!   secret method to implement here — see `secret_material` handling in `invoke`.
-//! - `invocation_id` is `canonical_hash(&ExecutorIdentity)` — the EXACT scheme the
-//!   runtime's `execute()` uses (`executor.rs`), so a `Started` event the runtime
-//!   logs pairs with the `Finished` receipt this host returns in
-//!   `RunStore::recover_effect_state`.
+//! - `invocation_id` is `inv.invocation_id()` = `canonical_hash(&InvocationIdentity)` —
+//!   the single-source-of-truth scheme shared by `DefaultNodeExecutor::execute`, the
+//!   store's `InvocationStarted` event, and `RunStore::recover_effect_state`. All three
+//!   derive from the LOGICAL identity, NOT the `ExecutorIdentity`.
 
 use std::collections::BTreeMap;
 
@@ -205,15 +205,10 @@ impl<E: ToolExecutor + Send + Sync> ToolHost for HostToolHost<E> {
         _secret_material: &[SecretMaterial],
     ) -> ExecutionReceipt {
         let identity = identity_of(inv);
-        // The pairing key MUST match what the STORE logs for `InvocationStarted`:
-        // `RunStore::commit_invocation_start` (store.rs) sets
-        // `invocation_id = canonical_hash(&prepared.identity)` — the LOGICAL
-        // `InvocationIdentity` (run/graph/node/generation), NOT the ExecutorIdentity —
-        // and `recover_effect_state` pairs Started↔Finished on that exact value. So we
-        // hash `inv.identity` here. (Note: the built-in `DefaultNodeExecutor::execute`
-        // currently hashes the ExecutorIdentity instead, which is a latent mismatch
-        // with the store; we follow the STORE, which is the recovery authority.)
-        let invocation_id = canonical_hash(&inv.identity).unwrap_or_default();
+        // Single source of truth: PreparedInvocation::invocation_id() =
+        // canonical_hash(&InvocationIdentity). This matches what the store logs
+        // for InvocationStarted so recover_effect_state pairs Started↔Finished.
+        let invocation_id = inv.invocation_id().unwrap_or_default();
 
         // The receipt builder closure keeps idempotency_key/executor/attempt/sub
         // consistent across every return path.

@@ -116,6 +116,18 @@ pub struct PreparedInvocation {
     pub prepared_hash: String,
 }
 
+impl PreparedInvocation {
+    /// The stable invocation id shared by `InvocationStarted` and the
+    /// `ExecutionReceipt`, so `recover_effect_state` can pair them. Derived from
+    /// the logical identity (`InvocationIdentity`, NOT the `ExecutorIdentity`),
+    /// matching the store's `invocation_id_of`. This is the single source of
+    /// truth for `invocation_id` across the executor, store, and all host
+    /// `ToolHost` implementations.
+    pub fn invocation_id(&self) -> Result<String, crate::hash::CanonicalizationError> {
+        crate::hash::canonical_hash(&self.identity)
+    }
+}
+
 /// Transient vs permanent prepare failure (spec §2.3): resolver/policy/secret
 /// store hiccup ≠ missing capability.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -1242,11 +1242,12 @@ impl<P: PayloadProtector> RunStore for SqliteRunStore<P> {
     }
 }
 
-/// `invocation_id = canonical_hash(&identity)` — the stable id shared by the
-/// Started event and the executor's receipt (so `recover_effect_state` can pair
-/// them). Mirrors `idempotency_key` derivation in `invocation.rs`.
+/// `invocation_id = canonical_hash(&InvocationIdentity)` — delegates to the
+/// single-source-of-truth method on `PreparedInvocation` so the store's
+/// `InvocationStarted` event and every executor receipt use the SAME derivation.
 fn invocation_id_of(prepared: &PreparedInvocation) -> Result<String, StoreError> {
-    interpreter_protocol::hash::canonical_hash(&prepared.identity)
+    prepared
+        .invocation_id()
         .map_err(|e| StoreError::Io(format!("canonical_hash: {e:?}")))
 }
 
@@ -1491,6 +1492,70 @@ mod tests {
         let loaded = store2.load_prepared("run-1", "nwrite").unwrap().unwrap();
         assert_eq!(loaded, prep);
         cleanup(&path);
+    }
+
+    // ---- regression: completed write node must NOT be falsely Unknown -----
+    //
+    // Before the unification fix, `DefaultNodeExecutor::execute` derived
+    // `invocation_id = canonical_hash(&ExecutorIdentity)` while the store's
+    // `InvocationStarted` used `canonical_hash(&InvocationIdentity)`.  A
+    // completed write node therefore had a Started event with identity-hash A
+    // but the receipt carried executor-hash B; `recover_effect_state` saw
+    // Started(A) without a matching Finished(A) and reported `Unknown` — even
+    // though the node had cleanly committed.
+    //
+    // Now both sides derive `invocation_id = canonical_hash(&InvocationIdentity)`
+    // via `PreparedInvocation::invocation_id()`, so the pairing is correct:
+    // Started+Finished both carry the same id → `recover_effect_state` returns
+    // `None` (no crash window).
+    #[test]
+    fn completed_write_node_is_not_falsely_unknown() {
+        let store = SqliteRunStore::open_in_memory(LocalKeyProtector::dev()).unwrap();
+        store.seed_budget("run-1", budget(3)).unwrap();
+        let prep = prepared("nwrite", "tool.transfer", "ACCOUNT-REG");
+
+        // Commit start: logs InvocationStarted{invocation_id = prep.invocation_id()}.
+        store.commit_invocation_start("run-1", &prep).unwrap();
+
+        // Build a receipt whose invocation_id also comes from prep.invocation_id()
+        // (the single source of truth): this mirrors what DefaultNodeExecutor::execute
+        // and all ToolHost implementations now do.
+        let rcpt = ExecutionReceipt {
+            invocation_id: invocation_id_of(&prep).unwrap(),
+            executor: ExecutorIdentity::Tool {
+                id: "tool.transfer".into(),
+                version: "1".into(),
+            },
+            attempt: 0,
+            idempotency_key: prep.idempotency_key.clone(),
+            effect_state: EffectState::Committed,
+            outcome: NodeOutcome::Success(sample_envelope()),
+            sub: None,
+        };
+
+        // Commit result: logs InvocationFinished(rcpt) with the same invocation_id.
+        store
+            .commit_invocation_result(
+                "run-1",
+                "nwrite",
+                &rcpt,
+                DecisionKind::Pass,
+                NodeState::Done,
+                &no_delta(),
+            )
+            .unwrap();
+
+        // recover_effect_state MUST return None: Started+Finished are paired →
+        // no crash window → node completed cleanly.
+        let invocation_id = invocation_id_of(&prep).unwrap();
+        let state = store
+            .recover_effect_state("run-1", &invocation_id, SideEffectClass::Irreversible)
+            .unwrap();
+        assert_eq!(
+            state,
+            EffectState::None,
+            "a COMPLETED write node (Started+Finished paired) must NOT be reported Unknown"
+        );
     }
 
     // ---- commit_invocation_result --------------------------------------

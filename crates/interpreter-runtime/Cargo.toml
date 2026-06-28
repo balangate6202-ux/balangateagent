@@ -20,6 +20,16 @@ async-trait = "0.1"
 # backs the crash-safe SqliteRunStore WAL (contract A8).
 rusqlite = { version = "0.31", features = ["bundled"] }
 tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
+# NOTE (A12 / Semantic output validation): the plan calls for JSON Schema Draft
+# 2020-12 via the `jsonschema` crate. The crate could NOT be fetched in this
+# environment (crates.io is unreachable: the local proxy at 127.0.0.1:7897 fails
+# the TLS handshake and direct access to index.crates.io is blocked — `cargo
+# fetch` errors with schannel SSL handshake failure on every retry). Per the
+# Phase 4b fallback clause, output-schema validation uses a documented minimal
+# subset validator (`schema_validate` in executor.rs) covering `type` / `required`
+# / `properties` / `enum` / `items`. To switch to the real crate once the network
+# is available: add `jsonschema = "0.18"` here and replace the body of
+# `schema_validate` with a `jsonschema::Draft202012` compile+validate call.
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

@@ -298,6 +298,28 @@ impl<P: PayloadProtector> SqliteRunStore<P> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         read_budget_tx(&conn, run_id)
     }
+
+    /// Count trace rows whose decoded event matches `pred` (test/inspection helper
+    /// used by recovery-runner tests to assert a recovery op left its own receipt).
+    #[cfg(test)]
+    pub fn count_trace<F: Fn(&TraceEvent) -> bool>(&self, run_id: &str, pred: F) -> usize {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn
+            .prepare("SELECT payload FROM trace WHERE run_id = ?1 ORDER BY commit_seq")
+            .expect("prepare trace scan");
+        let rows = stmt
+            .query_map([run_id], |row| row.get::<_, String>(0))
+            .expect("query trace");
+        let mut n = 0;
+        for row in rows {
+            let event: TraceEvent =
+                serde_json::from_str(&row.expect("trace row")).expect("decode trace event");
+            if pred(&event) {
+                n += 1;
+            }
+        }
+        n
+    }
 }
 
 // ---------------------------------------------------------------------------

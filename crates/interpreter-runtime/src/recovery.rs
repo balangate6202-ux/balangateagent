@@ -389,10 +389,29 @@ fn recovery_prepare_request(run_id: &str, op: &RecoveryInvocation) -> PrepareReq
         kind: NodeKind::Deterministic,
         capability: vec![],
         capability_ref: Some(op.capability_ref.clone()),
-        inputs: vec![],
+        // Bind the parent invocation id so the recovery capability acts on it AND so
+        // the resource-claim key resolves to `recovery:<parent_invocation_id>`. It is
+        // a `Constant` (runtime-supplied, trusted) — NOT a user `Task` input — so the
+        // Reversible recovery op is not gated by the "tainted write ⇒ approval" rule;
+        // the value originates from the engine's own invocation id, not the user.
+        inputs: vec![interpreter_protocol::graph::InputBinding {
+            source: interpreter_protocol::graph::InputSource::Constant {
+                value: serde_json::Value::String(op.parent_invocation_id.clone()),
+            },
+            as_param: "parent_invocation_id".to_string(),
+            required: true,
+            default: None,
+        }],
         output_schema: serde_json::json!({}),
         side_effect: recovery_side_effect(op),
-        resource_claims: vec![],
+        // A recovery op claims the parent invocation's resource so it serializes
+        // against any concurrent action on the same invocation (a compensate must
+        // hold what it reverses). The key resolves from `parent_invocation_id`.
+        resource_claims: vec![interpreter_protocol::graph::ResourceClaimTemplate {
+            namespace: "recovery".to_string(),
+            key_from_param: Some("parent_invocation_id".to_string()),
+            access: interpreter_protocol::graph::AccessMode::ExclusiveWrite,
+        }],
         timeout: Duration::from_secs(60),
         criticality: interpreter_protocol::graph::NodeCriticality::Required,
         requires_approval: None,
@@ -425,6 +444,422 @@ fn approval_human_request(approval_id: &str, prepared: &PreparedInvocation) -> H
     HumanRequest::Approval {
         approval_id: approval_id.to_string(),
         subject_summary: summary,
+    }
+}
+
+#[cfg(test)]
+mod runner_tests {
+    use super::*;
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use chrono::{DateTime, TimeZone, Utc};
+
+    use interpreter_protocol::approval::SinkClass;
+    use interpreter_protocol::data::{DataEnvelope, TrustLevel};
+    use interpreter_protocol::invocation::{
+        EffectState, ExecutionReceipt, ExecutorIdentity, NodeOutcome,
+    };
+    use interpreter_protocol::program::{ProgramProvenance, SignatureStatus};
+    use interpreter_protocol::traits::{
+        ModelSet, ResolutionContext, ResolvedModel, ResolvedTool, ScopeSets, SecretError,
+        SecretMaterial, SecretMaterializer, SecretResolver, ToolSet,
+    };
+    use interpreter_protocol::trace::TraceEvent;
+
+    use crate::executor::DefaultNodeExecutor;
+    use crate::policy::PartyPolicies;
+    use crate::resolver::ExecutorCatalog;
+    use crate::store::{LocalKeyProtector, SqliteRunStore};
+
+    fn fixed_now() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 6, 28, 12, 0, 0).unwrap()
+    }
+
+    // ---- ToolHost double: records whether invoke ran -----------------------
+
+    struct RecordingToolHost {
+        invoked: Arc<AtomicBool>,
+        effect_state: EffectState,
+    }
+
+    impl RecordingToolHost {
+        fn new(effect_state: EffectState) -> (Self, Arc<AtomicBool>) {
+            let invoked = Arc::new(AtomicBool::new(false));
+            (
+                Self {
+                    invoked: Arc::clone(&invoked),
+                    effect_state,
+                },
+                invoked,
+            )
+        }
+    }
+
+    #[async_trait]
+    impl ToolHost for RecordingToolHost {
+        async fn invoke(
+            &self,
+            inv: &PreparedInvocation,
+            _secret_material: &[SecretMaterial],
+        ) -> ExecutionReceipt {
+            self.invoked.store(true, Ordering::SeqCst);
+            ExecutionReceipt {
+                // The store pairs Started/Finished by invocation_id =
+                // canonical_hash(identity); the executor uses the same derivation, so
+                // mirror it here.
+                invocation_id: interpreter_protocol::hash::canonical_hash(&inv.identity).unwrap(),
+                executor: ExecutorIdentity::Tool {
+                    id: "tool.compensate".into(),
+                    version: "1".into(),
+                },
+                attempt: 0,
+                idempotency_key: inv.idempotency_key.clone(),
+                effect_state: self.effect_state,
+                outcome: NodeOutcome::Success(DataEnvelope::trusted(
+                    serde_json::json!({"recovered": true}),
+                    vec![],
+                    vec![],
+                )),
+                sub: None,
+            }
+        }
+        async fn epochs(&self) -> (u64, u64) {
+            (1, 1)
+        }
+        async fn tool_present(&self, _executor: &ExecutorIdentity) -> bool {
+            true
+        }
+    }
+
+    struct StubModelHost;
+    #[async_trait]
+    impl ModelHost for StubModelHost {
+        async fn complete(
+            &self,
+            _prompt: &str,
+            _output_schema: &serde_json::Value,
+        ) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({}))
+        }
+        fn identity(&self) -> ExecutorIdentity {
+            ExecutorIdentity::Model {
+                provider: "local".into(),
+                model: "llama".into(),
+                config_hash: "cfg".into(),
+            }
+        }
+        async fn epochs(&self) -> (u64, u64) {
+            (1, 1)
+        }
+        async fn model_present(&self, _executor: &ExecutorIdentity) -> bool {
+            true
+        }
+    }
+
+    struct StubSecretResolver;
+    impl SecretResolver for StubSecretResolver {
+        fn resolve_ref(&self, secret_id: &str) -> Result<serde_json::Value, SecretError> {
+            Ok(serde_json::json!({
+                "secret_ref": secret_id,
+                "secret_version": "v1",
+                "secret_digest": "d1",
+            }))
+        }
+    }
+
+    struct StubSecretMaterializer;
+    impl SecretMaterializer for StubSecretMaterializer {
+        fn materialize_exact(
+            &self,
+            secret_ref: &str,
+            version: &str,
+            expected_digest: &str,
+        ) -> Result<SecretMaterial, SecretError> {
+            Ok(SecretMaterial {
+                secret_ref: secret_ref.to_string(),
+                version: version.to_string(),
+                digest: expected_digest.to_string(),
+                material: b"x".to_vec(),
+            })
+        }
+    }
+
+    struct StubCatalog;
+    impl ExecutorCatalog for StubCatalog {
+        fn tool(&self, tool_id: &str) -> Option<ResolvedTool> {
+            Some(ResolvedTool {
+                id: tool_id.to_string(),
+                version: "1".into(),
+                supports_status_query: true,
+                supports_rollback: true,
+                supports_commit_prepared: true,
+                compensation_ref: Some("comp".into()),
+                // Benign sink so a Reversible recovery op with no tainted args is
+                // Allowed (Ready), not gated.
+                sink_classes: vec![SinkClass::StructuredData],
+            })
+        }
+        fn model(&self, _model_id: &str) -> Option<ResolvedModel> {
+            None
+        }
+    }
+
+    fn permissive_ctx() -> ResolutionContext {
+        let all = || ScopeSets {
+            tools: ToolSet { allowed: None },
+            models: ModelSet { allowed: None },
+        };
+        ResolutionContext {
+            system: all(),
+            tenant: all(),
+            user: all(),
+            skill: all(),
+            delegation: all(),
+            environment: all(),
+        }
+    }
+
+    fn provenance() -> ProgramProvenance {
+        ProgramProvenance {
+            publisher_id: "pub".into(),
+            signature_status: SignatureStatus::SignedTrusted,
+            trust: TrustLevel::Trusted,
+            checksum: "c".into(),
+        }
+    }
+
+    fn make_executor(
+        tools: RecordingToolHost,
+    ) -> DefaultNodeExecutor<RecordingToolHost, StubModelHost> {
+        DefaultNodeExecutor::new(
+            tools,
+            StubModelHost,
+            provenance(),
+            Box::new(StubSecretResolver),
+            Box::new(StubSecretMaterializer),
+            Box::new(StubCatalog),
+            PartyPolicies::default(),
+            permissive_ctx(),
+            fixed_now,
+        )
+    }
+
+    fn compensate_op() -> RecoveryInvocation {
+        RecoveryInvocation {
+            parent_invocation_id: "parent-inv-1".into(),
+            kind: RecoveryOperationKind::Compensate,
+            capability_ref: "tool.compensate".into(),
+        }
+    }
+
+    /// Seed a run with a budget and a Planned pending recovery so the runner's
+    /// `set_recovery_state` has a row to update (mirrors the interpreter committing
+    /// the recovery transition before dispatch).
+    fn seed_run(
+        store: &SqliteRunStore<LocalKeyProtector>,
+        run_id: &str,
+        recovery_id: &str,
+        op: &RecoveryInvocation,
+        step: u32,
+    ) {
+        store
+            .seed_budget(
+                run_id,
+                BudgetLedger {
+                    step,
+                    retrieval: 5,
+                    retry: 5,
+                    replan: 5,
+                },
+            )
+            .unwrap();
+        store
+            .commit_recovery_transition(
+                run_id,
+                &recovery_node_id(op),
+                &RecoveryAction::Compensate {
+                    invocation_id: op.parent_invocation_id.clone(),
+                    compensation_ref: "comp".into(),
+                },
+                &BudgetDelta {
+                    step: 0,
+                    retrieval: 0,
+                    retry: 0,
+                    replan: 0,
+                },
+                NodeState::Suspended,
+                None,
+                DecisionKind::NeedsRecovery,
+                recovery_id,
+            )
+            .unwrap();
+    }
+
+    fn count_finished(store: &SqliteRunStore<LocalKeyProtector>, run_id: &str) -> usize {
+        store.count_trace(run_id, |e| matches!(e, TraceEvent::InvocationFinished(_)))
+    }
+
+    // ---- tests ------------------------------------------------------------
+
+    #[tokio::test]
+    async fn compensate_op_runs_through_pipeline_and_leaves_own_receipt() {
+        let store = SqliteRunStore::open_in_memory(LocalKeyProtector::dev()).unwrap();
+        let op = compensate_op();
+        seed_run(&store, "run-1", "rec-1", &op, 3);
+        let (tools, invoked) = RecordingToolHost::new(EffectState::Committed);
+        let exec = make_executor(tools);
+        let locks = LockTable::new();
+        let runner = RecoveryRunner::new(&exec, &store);
+
+        let outcome = runner.run("run-1", &op, "rec-1", &locks).await.unwrap();
+
+        // The op ran (its own receipt), and execute was actually invoked.
+        assert!(invoked.load(Ordering::SeqCst), "tool invoke must have run");
+        let receipt = match outcome {
+            DispatchOutcome::Ran(receipt) => receipt,
+            other => panic!("expected Ran, got {other:?}"),
+        };
+        // The recovery op's OWN receipt — distinct invocation id from the parent.
+        assert_ne!(receipt.invocation_id, "parent-inv-1");
+        assert!(matches!(receipt.outcome, NodeOutcome::Success(_)));
+
+        // A recovery InvocationFinished receipt is durably in the store.
+        assert_eq!(
+            count_finished(&store, "run-1"),
+            1,
+            "exactly one recovery receipt persisted"
+        );
+        // recovery_state walked to Finished.
+        let snap = store.snapshot("run-1").unwrap();
+        let pr = snap
+            .pending_recoveries
+            .iter()
+            .find(|p| p.recovery_id == "rec-1")
+            .unwrap();
+        assert_eq!(pr.state, RecoveryDispatchState::Finished);
+    }
+
+    #[tokio::test]
+    async fn recovery_state_transitions_planned_started_finished() {
+        let store = SqliteRunStore::open_in_memory(LocalKeyProtector::dev()).unwrap();
+        let op = compensate_op();
+        seed_run(&store, "run-1", "rec-1", &op, 3);
+        // Right after the transition (before dispatch) the state is Planned.
+        let planned = store.snapshot("run-1").unwrap();
+        assert_eq!(
+            planned
+                .pending_recoveries
+                .iter()
+                .find(|p| p.recovery_id == "rec-1")
+                .unwrap()
+                .state,
+            RecoveryDispatchState::Planned
+        );
+
+        let (tools, _invoked) = RecordingToolHost::new(EffectState::Committed);
+        let exec = make_executor(tools);
+        let locks = LockTable::new();
+        let runner = RecoveryRunner::new(&exec, &store);
+        let outcome = runner.run("run-1", &op, "rec-1", &locks).await.unwrap();
+        assert!(matches!(outcome, DispatchOutcome::Ran(_)));
+
+        let finished = store.snapshot("run-1").unwrap();
+        assert_eq!(
+            finished
+                .pending_recoveries
+                .iter()
+                .find(|p| p.recovery_id == "rec-1")
+                .unwrap()
+                .state,
+            RecoveryDispatchState::Finished
+        );
+    }
+
+    #[tokio::test]
+    async fn lock_conflict_yields_busy_not_a_receipt() {
+        use interpreter_protocol::graph::{AccessMode, ResolvedResourceClaim};
+
+        let store = SqliteRunStore::open_in_memory(LocalKeyProtector::dev()).unwrap();
+        let op = compensate_op();
+        seed_run(&store, "run-1", "rec-1", &op, 3);
+        let (tools, invoked) = RecordingToolHost::new(EffectState::Committed);
+        let exec = make_executor(tools);
+        let locks = LockTable::new();
+        let runner = RecoveryRunner::new(&exec, &store);
+
+        // A FOREIGN owner exclusively holds the exact key the recovery op will claim
+        // (`recovery:<parent_invocation_id>`), so the runner's with_claims conflicts.
+        let _foreign = locks
+            .try_acquire(
+                "foreign-owner",
+                &[ResolvedResourceClaim {
+                    key: "recovery:parent-inv-1".into(),
+                    access: AccessMode::ExclusiveWrite,
+                }],
+            )
+            .unwrap();
+
+        let outcome = runner.run("run-1", &op, "rec-1", &locks).await.unwrap();
+
+        // Conflict → Busy, NOT a fake receipt, and execute NEVER ran.
+        assert!(
+            matches!(outcome, DispatchOutcome::Busy),
+            "lock conflict must yield Busy, got {outcome:?}"
+        );
+        assert!(
+            !invoked.load(Ordering::SeqCst),
+            "execute must not run under a lock conflict"
+        );
+        assert_eq!(count_finished(&store, "run-1"), 0, "no receipt on Busy");
+        // recovery_state never advanced past Planned.
+        let snap = store.snapshot("run-1").unwrap();
+        assert_eq!(
+            snap.pending_recoveries
+                .iter()
+                .find(|p| p.recovery_id == "rec-1")
+                .unwrap()
+                .state,
+            RecoveryDispatchState::Planned
+        );
+    }
+
+    #[tokio::test]
+    async fn wal_start_failure_means_execute_never_called_and_err_store() {
+        // Force commit_invocation_start to fail by seeding step=0 (StepExhausted).
+        let store = SqliteRunStore::open_in_memory(LocalKeyProtector::dev()).unwrap();
+        let op = compensate_op();
+        seed_run(&store, "run-1", "rec-1", &op, 0); // step=0 → start fails
+        let (tools, invoked) = RecordingToolHost::new(EffectState::Committed);
+        let exec = make_executor(tools);
+        let locks = LockTable::new();
+        let runner = RecoveryRunner::new(&exec, &store);
+
+        let result = runner.run("run-1", &op, "rec-1", &locks).await;
+
+        // WAL-start failed → Err(Store(..)), and execute was NEVER called.
+        assert!(
+            matches!(result, Err(RecoveryRunError::Store(_))),
+            "expected Err(Store), got {result:?}"
+        );
+        assert!(
+            !invoked.load(Ordering::SeqCst),
+            "execute must NOT run when WAL-start fails (no external action before durable start)"
+        );
+        // No recovery receipt persisted.
+        assert_eq!(count_finished(&store, "run-1"), 0);
+        // recovery_state stays Planned (never advanced to Started).
+        let snap = store.snapshot("run-1").unwrap();
+        assert_eq!(
+            snap.pending_recoveries
+                .iter()
+                .find(|p| p.recovery_id == "rec-1")
+                .unwrap()
+                .state,
+            RecoveryDispatchState::Planned
+        );
     }
 }
 

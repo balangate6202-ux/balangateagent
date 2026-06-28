@@ -239,13 +239,17 @@ fn supports_status_query(ctx: &RecoveryContext) -> bool {
 /// (prepare→policy→approval→lock→WAL→execute), leaving its own receipt (A13).
 pub struct RecoveryRunner<'a, T: ToolHost, M: ModelHost> {
     executor: &'a DefaultNodeExecutor<T, M>,
-    store: &'a dyn RunStore,
+    store: &'a (dyn RunStore + Send + Sync),
 }
 
 impl<'a, T: ToolHost, M: ModelHost> RecoveryRunner<'a, T, M> {
     /// Wire the runner over an executor + store (both borrowed; the runner is a
-    /// thin orchestrator, it owns nothing).
-    pub fn new(executor: &'a DefaultNodeExecutor<T, M>, store: &'a dyn RunStore) -> Self {
+    /// thin orchestrator, it owns nothing). The store bound is `Send + Sync` so the
+    /// dispatch future stays `Send` (the `Interpreter` spine drives it).
+    pub fn new(
+        executor: &'a DefaultNodeExecutor<T, M>,
+        store: &'a (dyn RunStore + Send + Sync),
+    ) -> Self {
         Self { executor, store }
     }
 

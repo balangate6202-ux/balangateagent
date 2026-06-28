@@ -36,9 +36,13 @@ use interpreter_protocol::invocation::{EffectState, ExecutionReceipt, PreparedIn
 use interpreter_protocol::recovery::{
     PendingRecovery, RecoveryAction, RecoveryDispatchState,
 };
+use interpreter_protocol::data::DataEnvelope;
+use interpreter_protocol::graph::ExecGraph;
 use interpreter_protocol::run::RunSnapshot;
 use interpreter_protocol::trace::{DecisionKind, TraceEvent};
-use interpreter_protocol::traits::{EncryptedPayload, PayloadProtector, RunStore, StoreError};
+use interpreter_protocol::traits::{
+    EncryptedPayload, PayloadProtector, RunStore, StoreError, TaskSpec,
+};
 
 use rusqlite::{Connection, OptionalExtension};
 
@@ -219,7 +223,8 @@ impl<P: PayloadProtector> SqliteRunStore<P> {
                 next_seq         INTEGER NOT NULL DEFAULT 0,
                 graph_revision   INTEGER NOT NULL DEFAULT 0,
                 task_spec_sealed BLOB,
-                graph            TEXT
+                graph            TEXT,
+                cancelled        INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS trace (
                 run_id     TEXT NOT NULL,
@@ -265,9 +270,34 @@ impl<P: PayloadProtector> SqliteRunStore<P> {
                 state          TEXT NOT NULL,
                 PRIMARY KEY (run_id, recovery_id)
             );
+            CREATE TABLE IF NOT EXISTS output_envelope (
+                run_id  TEXT NOT NULL,
+                node_id TEXT NOT NULL,
+                sealed       BLOB NOT NULL,
+                key_id       TEXT NOT NULL,
+                nonce        BLOB NOT NULL,
+                payload_hash TEXT NOT NULL,
+                PRIMARY KEY (run_id, node_id)
+            );
+            CREATE TABLE IF NOT EXISTS node_generation (
+                run_id     TEXT NOT NULL,
+                node_id    TEXT NOT NULL,
+                generation INTEGER NOT NULL,
+                PRIMARY KEY (run_id, node_id)
+            );
+            CREATE TABLE IF NOT EXISTS approved_node (
+                run_id  TEXT NOT NULL,
+                node_id TEXT NOT NULL,
+                PRIMARY KEY (run_id, node_id)
+            );
             ",
         )
         .map_err(sql_err)?;
+        // Defensive migration for stores created before `cancelled` existed.
+        let _ = conn.execute(
+            "ALTER TABLE run_meta ADD COLUMN cancelled INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         Ok(())
     }
 
@@ -319,6 +349,403 @@ impl<P: PayloadProtector> SqliteRunStore<P> {
             }
         }
         n
+    }
+
+    // -----------------------------------------------------------------------
+    // Spine-support methods (contract A14) — run seeding / reads / generation
+    // tracking / output-envelope persistence. These are inherent (not part of
+    // the `RunStore` trait) because they are the interpreter's setup/read seam,
+    // not the atomic WAL/budget surface.
+    // -----------------------------------------------------------------------
+
+    /// Whether a run has already been seeded (`start` is idempotent: a second
+    /// `start` with the same `run_id` must NOT re-seed or re-run side effects).
+    pub fn run_exists(&self, run_id: &str) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM run_meta WHERE run_id = ?1 AND graph IS NOT NULL",
+                [run_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        Ok(found.is_some())
+    }
+
+    /// Seed a fresh run in ONE tx: persist the compiled graph + sealed task spec +
+    /// graph_revision, seed the authoritative budget, and set every node to
+    /// `Pending`. Idempotent guard: if the run already has a graph this is a no-op
+    /// (so a racing/repeat `start` never re-seeds).
+    pub fn seed_run(
+        &self,
+        run_id: &str,
+        graph: &ExecGraph,
+        task: &TaskSpec,
+        budget: BudgetLedger,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.unchecked_transaction().map_err(sql_err)?;
+        // Idempotency: bail if already seeded.
+        let already: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM run_meta WHERE run_id = ?1 AND graph IS NOT NULL",
+                [run_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        if already.is_some() {
+            return Ok(());
+        }
+        let graph_text = serde_json::to_string(graph).map_err(json_err)?;
+        let task_plaintext = serde_json::to_vec(task).map_err(json_err)?;
+        let sealed = self
+            .protector
+            .seal(&task_plaintext)
+            .map_err(|e| StoreError::Io(format!("seal task: {e:?}")))?;
+        tx.execute(
+            "INSERT INTO run_meta (run_id, next_seq, graph_revision, task_spec_sealed, graph, cancelled)
+             VALUES (?1, 0, ?2, ?3, ?4, 0)
+             ON CONFLICT(run_id) DO UPDATE SET
+                graph_revision = excluded.graph_revision,
+                task_spec_sealed = excluded.task_spec_sealed,
+                graph = excluded.graph",
+            rusqlite::params![run_id, graph.revision, sealed.ciphertext, graph_text],
+        )
+        .map_err(sql_err)?;
+        // The sealed task key/nonce/hash ride alongside the prepared protector's
+        // own scheme; we re-seal on read using the same protector, so store the
+        // envelope fields in a side table keyed by run.
+        tx.execute(
+            "INSERT INTO output_envelope (run_id, node_id, sealed, key_id, nonce, payload_hash)
+             VALUES (?1, '__task_spec__', ?2, ?3, ?4, ?5)
+             ON CONFLICT(run_id, node_id) DO UPDATE SET
+                sealed = excluded.sealed, key_id = excluded.key_id,
+                nonce = excluded.nonce, payload_hash = excluded.payload_hash",
+            rusqlite::params![
+                run_id,
+                sealed.ciphertext,
+                sealed.key_id,
+                sealed.nonce,
+                sealed.payload_hash
+            ],
+        )
+        .map_err(sql_err)?;
+        // Seed budget.
+        tx.execute(
+            "INSERT INTO budget (run_id, step, retrieval, retry, replan)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(run_id) DO UPDATE SET
+                step=excluded.step, retrieval=excluded.retrieval,
+                retry=excluded.retry, replan=excluded.replan",
+            rusqlite::params![
+                run_id,
+                budget.step,
+                budget.retrieval,
+                budget.retry,
+                budget.replan
+            ],
+        )
+        .map_err(sql_err)?;
+        // Initial node states: all Pending.
+        for node in &graph.nodes {
+            set_node_state_tx(&tx, run_id, &node.id, NodeState::Pending)?;
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(())
+    }
+
+    /// Read the persisted compiled graph for a run.
+    pub fn read_graph(&self, run_id: &str) -> Result<ExecGraph, StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let text: Option<String> = conn
+            .query_row(
+                "SELECT graph FROM run_meta WHERE run_id = ?1",
+                [run_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?
+            .flatten();
+        let text = text.ok_or_else(|| StoreError::NotFound(format!("graph for run {run_id}")))?;
+        serde_json::from_str(&text).map_err(json_err)
+    }
+
+    /// Read the (sealed) task spec for a run, opening it via the protector.
+    pub fn read_task_spec(&self, run_id: &str) -> Result<TaskSpec, StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let sealed = conn
+            .query_row(
+                "SELECT sealed, key_id, nonce, payload_hash FROM output_envelope
+                 WHERE run_id = ?1 AND node_id = '__task_spec__'",
+                [run_id],
+                |row| {
+                    Ok(EncryptedPayload {
+                        ciphertext: row.get(0)?,
+                        key_id: row.get(1)?,
+                        nonce: row.get(2)?,
+                        payload_hash: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(sql_err)?
+            .ok_or_else(|| StoreError::NotFound(format!("task spec for run {run_id}")))?;
+        let plaintext = self
+            .protector
+            .open(&sealed)
+            .map_err(|e| StoreError::Io(format!("open task: {e:?}")))?;
+        serde_json::from_slice(&plaintext).map_err(json_err)
+    }
+
+    /// Set a single node's state (spine helper; outside the atomic WAL methods).
+    pub fn set_node_state(
+        &self,
+        run_id: &str,
+        node_id: &str,
+        state: NodeState,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        set_node_state_tx(&conn, run_id, node_id, state)
+    }
+
+    /// The store-tracked execution generation for a node (starts at 0).
+    pub fn read_generation(&self, run_id: &str, node_id: &str) -> Result<u32, StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let gen: Option<i64> = conn
+            .query_row(
+                "SELECT generation FROM node_generation WHERE run_id = ?1 AND node_id = ?2",
+                rusqlite::params![run_id, node_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        Ok(gen.unwrap_or(0) as u32)
+    }
+
+    /// Bump a node's execution generation (re-prepare / alternative). Persisted so
+    /// resume rebuilds the same generation from the snapshot.
+    pub fn bump_generation(&self, run_id: &str, node_id: &str) -> Result<u32, StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let current: i64 = conn
+            .query_row(
+                "SELECT generation FROM node_generation WHERE run_id = ?1 AND node_id = ?2",
+                rusqlite::params![run_id, node_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?
+            .unwrap_or(0);
+        let next = current + 1;
+        conn.execute(
+            "INSERT INTO node_generation (run_id, node_id, generation) VALUES (?1, ?2, ?3)
+             ON CONFLICT(run_id, node_id) DO UPDATE SET generation = excluded.generation",
+            rusqlite::params![run_id, node_id, next],
+        )
+        .map_err(sql_err)?;
+        Ok(next as u32)
+    }
+
+    /// Persist a node's output `DataEnvelope` (sealed — A9) so downstream nodes can
+    /// bind it on `Pass`. Stored under the node id; `__task_spec__` is reserved.
+    pub fn store_output_envelope(
+        &self,
+        run_id: &str,
+        node_id: &str,
+        envelope: &DataEnvelope,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let plaintext = serde_json::to_vec(envelope).map_err(json_err)?;
+        let sealed = self
+            .protector
+            .seal(&plaintext)
+            .map_err(|e| StoreError::Io(format!("seal output: {e:?}")))?;
+        conn.execute(
+            "INSERT INTO output_envelope (run_id, node_id, sealed, key_id, nonce, payload_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(run_id, node_id) DO UPDATE SET
+                sealed = excluded.sealed, key_id = excluded.key_id,
+                nonce = excluded.nonce, payload_hash = excluded.payload_hash",
+            rusqlite::params![
+                run_id,
+                node_id,
+                sealed.ciphertext,
+                sealed.key_id,
+                sealed.nonce,
+                sealed.payload_hash
+            ],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
+    /// Load a node's persisted output `DataEnvelope` (for downstream binding).
+    pub fn load_output_envelope(
+        &self,
+        run_id: &str,
+        node_id: &str,
+    ) -> Result<Option<DataEnvelope>, StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let sealed = conn
+            .query_row(
+                "SELECT sealed, key_id, nonce, payload_hash FROM output_envelope
+                 WHERE run_id = ?1 AND node_id = ?2",
+                rusqlite::params![run_id, node_id],
+                |row| {
+                    Ok(EncryptedPayload {
+                        ciphertext: row.get(0)?,
+                        key_id: row.get(1)?,
+                        nonce: row.get(2)?,
+                        payload_hash: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(sql_err)?;
+        let Some(sealed) = sealed else {
+            return Ok(None);
+        };
+        let plaintext = self
+            .protector
+            .open(&sealed)
+            .map_err(|e| StoreError::Io(format!("open output: {e:?}")))?;
+        let envelope: DataEnvelope = serde_json::from_slice(&plaintext).map_err(json_err)?;
+        Ok(Some(envelope))
+    }
+
+    /// Seal + persist a `PreparedInvocation` WITHOUT consuming budget or flipping
+    /// the node to Running (used to commit an approval suspension — the prepared is
+    /// kept so resume runs the EXACT same prepared, A14). Plaintext never hits disk.
+    pub fn persist_prepared(
+        &self,
+        run_id: &str,
+        node_id: &str,
+        prepared: &PreparedInvocation,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        seal_prepared_tx(&conn, &self.protector, run_id, node_id, prepared)
+    }
+
+    /// Persist a `HumanRequest` for a node (suspension surfacing) outside an atomic
+    /// commit (the recovery path uses the in-tx variant instead).
+    pub fn persist_human_request(
+        &self,
+        run_id: &str,
+        node_id: &str,
+        human: &HumanRequest,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        upsert_human_request_tx(&conn, run_id, node_id, human)
+    }
+
+    /// Read all persisted `HumanRequest`s for a run (for `WaitingForHuman`).
+    pub fn read_human_requests(&self, run_id: &str) -> Result<Vec<HumanRequest>, StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn
+            .prepare("SELECT payload FROM human_request WHERE run_id = ?1 ORDER BY node_id")
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map([run_id], |row| row.get::<_, String>(0))
+            .map_err(sql_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let payload = row.map_err(sql_err)?;
+            out.push(serde_json::from_str(&payload).map_err(json_err)?);
+        }
+        Ok(out)
+    }
+
+    /// Clear a node's persisted `HumanRequest` (e.g. after an approval is admitted).
+    pub fn clear_human_request(&self, run_id: &str, node_id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "DELETE FROM human_request WHERE run_id = ?1 AND node_id = ?2",
+            rusqlite::params![run_id, node_id],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
+    /// Mark a node as approval-admitted: on the next drive it executes its EXISTING
+    /// persisted prepared (no re-prepare). Also clears its human request.
+    pub fn mark_node_approved(&self, run_id: &str, node_id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.unchecked_transaction().map_err(sql_err)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO approved_node (run_id, node_id) VALUES (?1, ?2)",
+            rusqlite::params![run_id, node_id],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM human_request WHERE run_id = ?1 AND node_id = ?2",
+            rusqlite::params![run_id, node_id],
+        )
+        .map_err(sql_err)?;
+        set_node_state_tx(&tx, run_id, node_id, NodeState::Pending)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(())
+    }
+
+    /// Whether a node was approval-admitted (drive runs its persisted prepared).
+    pub fn is_node_approved(&self, run_id: &str, node_id: &str) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM approved_node WHERE run_id = ?1 AND node_id = ?2",
+                rusqlite::params![run_id, node_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        Ok(found.is_some())
+    }
+
+    /// Clear a node's approval-admitted flag (after it executes once).
+    pub fn clear_node_approved(&self, run_id: &str, node_id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "DELETE FROM approved_node WHERE run_id = ?1 AND node_id = ?2",
+            rusqlite::params![run_id, node_id],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
+    /// Mark a run cancelled (idempotent). Returns whether it was newly cancelled
+    /// vs already terminal/cancelled.
+    pub fn mark_cancelled(&self, run_id: &str) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let exists: Option<i64> = conn
+            .query_row("SELECT cancelled FROM run_meta WHERE run_id = ?1", [run_id], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(sql_err)?;
+        match exists {
+            None => Ok(false),
+            Some(1) => Ok(false),
+            Some(_) => {
+                conn.execute(
+                    "UPDATE run_meta SET cancelled = 1 WHERE run_id = ?1",
+                    [run_id],
+                )
+                .map_err(sql_err)?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Whether a run is cancelled.
+    pub fn is_cancelled(&self, run_id: &str) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let cancelled: Option<i64> = conn
+            .query_row("SELECT cancelled FROM run_meta WHERE run_id = ?1", [run_id], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(sql_err)?;
+        Ok(cancelled == Some(1))
     }
 }
 

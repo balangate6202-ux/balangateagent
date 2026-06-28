@@ -20,9 +20,13 @@ pub mod binder;
 pub mod compiler;
 pub mod evaluator;
 pub mod executor;
+pub mod interpreter;
 pub mod locks;
 pub mod policy;
 pub mod recovery;
 pub mod resolver;
 pub mod store;
 pub mod validate;
+
+#[cfg(test)]
+pub mod test_support;

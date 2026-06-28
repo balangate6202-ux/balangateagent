@@ -330,8 +330,11 @@ impl<P: PayloadProtector> SqliteRunStore<P> {
     }
 
     /// Count trace rows whose decoded event matches `pred` (test/inspection helper
-    /// used by recovery-runner tests to assert a recovery op left its own receipt).
-    #[cfg(test)]
+    /// used by recovery-runner tests and the §7 fault-injection integration suite
+    /// to assert a recovery op left its own receipt / a Decision was recorded).
+    /// Gated to test builds + the `testing` feature so it never enters the normal
+    /// library surface.
+    #[cfg(any(test, feature = "testing"))]
     pub fn count_trace<F: Fn(&TraceEvent) -> bool>(&self, run_id: &str, pred: F) -> usize {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut stmt = conn

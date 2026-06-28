@@ -28,5 +28,9 @@ pub mod resolver;
 pub mod store;
 pub mod validate;
 
-#[cfg(test)]
+// `test_support` holds the reusable Spine/store/executor doubles + builders. It
+// is compiled for the crate's own unit tests AND (via the `testing` feature) for
+// the dedicated `tests/fault_injection.rs` §7 release-gate integration suite, so
+// the gate reuses the exact same doubles rather than reinventing them.
+#[cfg(any(test, feature = "testing"))]
 pub mod test_support;

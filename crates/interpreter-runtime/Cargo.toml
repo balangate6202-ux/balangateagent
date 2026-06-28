@@ -31,5 +31,16 @@ tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
 # is available: add `jsonschema = "0.18"` here and replace the body of
 # `schema_validate` with a `jsonschema::Draft202012` compile+validate call.
 
+[features]
+# Exposes `test_support` (the Spine/store/executor doubles) to the dedicated §7
+# fault-injection integration suite (`tests/fault_injection.rs`). The integration
+# suite enables this on itself via a dev-dep self-reference so the doubles are NOT
+# part of the normal `lib` build surface.
+testing = []
+
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+# Self-dependency with the `testing` feature so the integration test (a separate
+# crate) can `use interpreter_runtime::test_support::*` without that module being
+# compiled into the default library build.
+interpreter-runtime = { path = ".", features = ["testing"] }

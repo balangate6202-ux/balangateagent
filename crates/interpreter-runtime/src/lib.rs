@@ -17,6 +17,7 @@
 pub mod adapter;
 pub mod binder;
 pub mod compiler;
+pub mod locks;
 pub mod policy;
 pub mod resolver;
 pub mod store;

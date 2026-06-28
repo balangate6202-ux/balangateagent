@@ -18,6 +18,7 @@ pub mod adapter;
 pub mod approval;
 pub mod binder;
 pub mod compiler;
+pub mod evaluator;
 pub mod executor;
 pub mod locks;
 pub mod policy;

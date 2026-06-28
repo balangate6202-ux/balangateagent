@@ -12,10 +12,15 @@
 //! - [`model_host`] (INT-3): the host-backed [`ModelHost`] over the real local
 //!   Llama model (B8 real identity + B10 health check).
 //!
-//! Later INT tasks add `service` and `cli`.
+//! - [`service`] (INT-4): [`service::SpineService`] — the single seam that composes
+//!   the whole Spine over the REAL host backends (B1) and IS the skill-execution path
+//!   (B2), shared by the CLI (INT-5) now and the IPC path (Phase B) later.
+//!
+//! Later INT tasks add `cli`.
 
 pub mod catalog;
 pub mod model_host;
+pub mod service;
 pub mod tool_host;
 
 /// The host's `(policy_epoch, authority_epoch)` TOCTOU anchors. Single-machine host

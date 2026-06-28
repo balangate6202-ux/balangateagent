@@ -354,6 +354,29 @@ impl<P: PayloadProtector> SqliteRunStore<P> {
         n
     }
 
+    /// Read the full ordered trace for a run (every `TraceEvent` in `commit_seq`
+    /// order). The production read seam for surfacing a run's decision/invocation
+    /// log — used by the agent-host `SpineService::trace` (the CLI `trace`
+    /// command). Unlike [`count_trace`](Self::count_trace) (test-only predicate
+    /// counter) this is part of the normal library surface. Returns an empty Vec
+    /// for an unknown run (no trace rows).
+    pub fn read_trace(&self, run_id: &str) -> Result<Vec<TraceEvent>, StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn
+            .prepare("SELECT payload FROM trace WHERE run_id = ?1 ORDER BY commit_seq")
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map([run_id], |row| row.get::<_, String>(0))
+            .map_err(sql_err)?;
+        let mut events = Vec::new();
+        for row in rows {
+            let payload = row.map_err(sql_err)?;
+            let event: TraceEvent = serde_json::from_str(&payload).map_err(json_err)?;
+            events.push(event);
+        }
+        Ok(events)
+    }
+
     // -----------------------------------------------------------------------
     // Spine-support methods (contract A14) — run seeding / reads / generation
     // tracking / output-envelope persistence. These are inherent (not part of

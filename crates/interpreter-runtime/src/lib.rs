@@ -15,6 +15,7 @@
 //!   "deferred" path).
 
 pub mod adapter;
+pub mod approval;
 pub mod binder;
 pub mod compiler;
 pub mod locks;

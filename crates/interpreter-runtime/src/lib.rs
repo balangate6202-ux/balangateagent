@@ -22,6 +22,7 @@ pub mod evaluator;
 pub mod executor;
 pub mod locks;
 pub mod policy;
+pub mod recovery;
 pub mod resolver;
 pub mod store;
 pub mod validate;

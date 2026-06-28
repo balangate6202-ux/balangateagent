@@ -62,7 +62,8 @@ use interpreter_protocol::run::{
     ExternalEvent, QuiescentRunStatus, RunRequest, RunSnapshot, RuntimeFeatures,
 };
 use interpreter_protocol::traits::{
-    Interpreter, ResolvedModel, SecretError, SecretMaterial, SecretMaterializer, SecretResolver,
+    Interpreter, ResolvedModel, RunStore, SecretError, SecretMaterial, SecretMaterializer,
+    SecretResolver,
 };
 use interpreter_protocol::trace::TraceEvent;
 
@@ -297,6 +298,95 @@ impl SpineService {
     /// The available skill ids (for the CLI `list` command / diagnostics).
     pub fn skill_ids(&self) -> impl Iterator<Item = &str> {
         self.skills.keys().map(String::as_str)
+    }
+
+    /// Sign an `Approved` receipt for ALL pending `HumanRequest::Approval` entries of
+    /// `run_id`, returning an `ExternalEvent` carrying the FIRST signed receipt.
+    ///
+    /// This is the legitimate single-machine "human-at-the-CLI approves" path (B6).
+    /// The flow:
+    ///   1. Read the run's `suspensions` from the snapshot to find the suspended node.
+    ///   2. Load the persisted `PreparedInvocation` for that node.
+    ///   3. Extract its `approval_subject` (set by the executor at prepare-time).
+    ///   4. Sign `ApprovalDecision::Approved` using the service's own `ApprovalAuthority`.
+    ///   5. Return an `ExternalEvent { approval: Some(receipt), .. }`.
+    ///
+    /// Only the FIRST suspension is handled per call — call `resume` after each
+    /// `approve_pending` to advance the run, then call again if still `WaitingForHuman`.
+    ///
+    /// Returns `Err` if the run has no pending approval, if the subject is missing from
+    /// the persisted prepared invocation, or if signing fails (canonicalization error).
+    pub fn approve_pending(&self, run_id: &str) -> Result<ExternalEvent, String> {
+        // (1) Snapshot → suspended node ids.
+        let store = self.interpreter.store();
+        let snapshot = store
+            .snapshot(run_id)
+            .map_err(|e| format!("cannot read snapshot for {run_id}: {e:?}"))?;
+
+        let node_id = snapshot
+            .suspensions
+            .first()
+            .cloned()
+            .ok_or_else(|| format!("run {run_id} has no pending suspensions"))?;
+
+        // (2) Load the persisted PreparedInvocation for the suspended node.
+        let prepared = store
+            .load_prepared(run_id, &node_id)
+            .map_err(|e| format!("cannot load prepared for ({run_id}, {node_id}): {e:?}"))?
+            .ok_or_else(|| {
+                format!("no persisted prepared invocation found for ({run_id}, {node_id})")
+            })?;
+
+        // (3) Extract the ApprovalSubject — the executor stamps this at prepare time.
+        let subject = prepared.approval_subject.ok_or_else(|| {
+            format!(
+                "prepared invocation for ({run_id}, {node_id}) carries no approval_subject — \
+                 the node may not require approval"
+            )
+        })?;
+
+        // (4) Sign Approved over the exact subject using the host's authority.
+        // The ApprovalAuthority is private to the Spine; we re-build one with the SAME
+        // dev key/id (v1 placeholder — matches the authority the Spine uses at gate
+        // time, so `gate_admits` will verify successfully).
+        let authority = ApprovalAuthority::new(DEV_APPROVAL_KEY_ID, DEV_APPROVAL_KEY);
+        let receipt = authority
+            .sign(
+                subject,
+                interpreter_protocol::approval::ApprovalDecision::Approved,
+                "cli-human",
+            )
+            .map_err(|e| format!("approval signing failed: {e:?}"))?;
+
+        // (5) Wrap in ExternalEvent.
+        Ok(ExternalEvent {
+            approval: Some(receipt),
+            human_decision: None,
+        })
+    }
+
+    /// Start a skill run with an explicit run id (for the CLI interpret command,
+    /// which prints the run id so the user can `resume`/`status`/`trace` it later).
+    pub async fn start_skill_with_id(
+        &self,
+        run_id: &str,
+        skill_id: &str,
+        task_spec: serde_json::Value,
+    ) -> QuiescentRunStatus {
+        if !self.skills.contains_key(skill_id) {
+            return QuiescentRunStatus::Failed(
+                interpreter_protocol::budget::Termination::Unrecoverable(format!(
+                    "unknown skill: {skill_id}"
+                )),
+            );
+        }
+        self.interpreter
+            .start(RunRequest {
+                run_id: run_id.to_string(),
+                skill_id: skill_id.to_string(),
+                task_spec,
+            })
+            .await
     }
 
     /// Generate a fresh, deterministic-ish run id from `(skill_id, task, now)`. The

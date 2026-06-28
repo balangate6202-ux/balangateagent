@@ -521,7 +521,11 @@ impl<T: ToolHost, M: ModelHost> interpreter_protocol::traits::NodeExecutor
 
     async fn execute(&self, inv: &PreparedInvocation) -> ExecutionReceipt {
         let identity = Self::identity_of(&inv.executor);
-        let invocation_id = canonical_hash(&identity).unwrap_or_default();
+        // Single source of truth: canonical_hash(&InvocationIdentity), matching
+        // the store's `InvocationStarted` event so recover_effect_state can pair
+        // Started↔Finished. We keep `identity` for the `executor:` field of the
+        // receipt but derive `invocation_id` from the LOGICAL identity (spec §2.3).
+        let invocation_id = inv.invocation_id().unwrap_or_default();
         match &inv.executor {
             ExecutorTarget::Tool(_) => self.execute_tool(inv, identity, invocation_id).await,
             ExecutorTarget::Model(_) => self.execute_model(inv, identity, invocation_id).await,
@@ -1097,7 +1101,7 @@ mod tests {
                 versions.push(material.version.clone());
             }
             ExecutionReceipt {
-                invocation_id: inv.prepared_hash.clone(),
+                invocation_id: inv.invocation_id().unwrap_or_default(),
                 executor: DefaultNodeExecutor::<RecordingToolHost, StubModelHost>::identity_of(
                     &inv.executor,
                 ),

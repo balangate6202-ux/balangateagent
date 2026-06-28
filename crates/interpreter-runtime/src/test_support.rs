@@ -101,7 +101,7 @@ impl ToolHost for TestToolHost {
             "node": inv.identity.node_id.clone(),
         });
         ExecutionReceipt {
-            invocation_id: invocation_id_of(&inv.executor),
+            invocation_id: invocation_id_of(inv),
             executor: identity_of(&inv.executor),
             attempt: 0,
             idempotency_key: inv.idempotency_key.clone(),
@@ -156,7 +156,7 @@ impl ToolHost for FlakyToolHost {
             ))
         };
         ExecutionReceipt {
-            invocation_id: invocation_id_of(&inv.executor),
+            invocation_id: invocation_id_of(inv),
             executor: identity_of(&inv.executor),
             attempt: 0,
             idempotency_key: inv.idempotency_key.clone(),
@@ -193,7 +193,7 @@ impl ToolHost for UnknownEffectToolHost {
     ) -> ExecutionReceipt {
         self.invoke_count.fetch_add(1, Ordering::SeqCst);
         ExecutionReceipt {
-            invocation_id: invocation_id_of(&inv.executor),
+            invocation_id: invocation_id_of(inv),
             executor: identity_of(&inv.executor),
             attempt: 0,
             idempotency_key: inv.idempotency_key.clone(),
@@ -517,13 +517,12 @@ fn identity_of(target: &interpreter_protocol::invocation::ExecutorTarget) -> Exe
     }
 }
 
-/// `invocation_id = canonical_hash(&identity_of(target))` — matches the store's
-/// `invocation_id_of`, so `recover_effect_state` can pair Started/Finished.
-fn invocation_id_of(target: &interpreter_protocol::invocation::ExecutorTarget) -> String {
-    // The store pairs on canonical_hash(&prepared.identity), but the receipt's
-    // invocation_id is informational for the spine; we use the executor identity
-    // hash here (the value is not load-bearing for the happy/recovery paths).
-    interpreter_protocol::hash::canonical_hash(&identity_of(target)).unwrap_or_default()
+/// `invocation_id = canonical_hash(&InvocationIdentity)` — delegates to the
+/// single-source-of-truth `PreparedInvocation::invocation_id()` so test double
+/// receipts pair correctly with `InvocationStarted` events in
+/// `recover_effect_state`.
+fn invocation_id_of(inv: &PreparedInvocation) -> String {
+    inv.invocation_id().unwrap_or_default()
 }
 
 /// Build `upstream` map (node_id -> envelope) for direct prepare-level tests.

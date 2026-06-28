@@ -1,0 +1,121 @@
+{
+  "skill_id": "sample.read_patch_apply",
+  "skill_version": "1.0.0",
+  "program_checksum": "sample-read-patch-apply-v1",
+  "provenance": {
+    "publisher_id": "agent-host",
+    "signature_status": "SignedTrusted",
+    "trust": "Trusted",
+    "checksum": "sample-read-patch-apply-v1"
+  },
+  "steps": [
+    {
+      "id": "read",
+      "kind": "Deterministic",
+      "capability_ref": "read_file",
+      "capability": ["Read"],
+      "inputs": [
+        {
+          "source": { "Constant": { "value": "examples/workspace/notes.md" } },
+          "as_param": "path",
+          "required": true,
+          "default": null
+        }
+      ],
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "content": { "type": "string" }
+        },
+        "required": ["content"]
+      },
+      "side_effect": "ReadOnly",
+      "resource_claims": [],
+      "timeout": 30,
+      "criticality": "Required",
+      "requires_approval": null,
+      "preconditions": [],
+      "postconditions": [],
+      "evaluator_ref": null
+    },
+    {
+      "id": "make_patch",
+      "kind": "Semantic",
+      "capability_ref": "qwen-local",
+      "capability": ["Compute"],
+      "inputs": [
+        {
+          "source": { "Node": { "node_id": "read", "json_pointer": "/content" } },
+          "as_param": "content",
+          "required": true,
+          "default": null
+        }
+      ],
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "path": { "type": "string" },
+          "patch": { "type": "string" }
+        },
+        "required": ["path", "patch"],
+        "additionalProperties": false
+      },
+      "side_effect": "Pure",
+      "resource_claims": [],
+      "timeout": 60,
+      "criticality": "Required",
+      "requires_approval": null,
+      "preconditions": [],
+      "postconditions": [],
+      "evaluator_ref": null
+    },
+    {
+      "id": "apply",
+      "kind": "Deterministic",
+      "capability_ref": "apply_patch",
+      "capability": ["Write"],
+      "inputs": [
+        {
+          "source": { "Node": { "node_id": "make_patch", "json_pointer": "/path" } },
+          "as_param": "path",
+          "required": true,
+          "default": null
+        },
+        {
+          "source": { "Node": { "node_id": "read", "json_pointer": "/content" } },
+          "as_param": "expected",
+          "required": true,
+          "default": null
+        },
+        {
+          "source": { "Node": { "node_id": "make_patch", "json_pointer": "/patch" } },
+          "as_param": "replacement",
+          "required": true,
+          "default": null
+        }
+      ],
+      "output_schema": {
+        "type": "object"
+      },
+      "side_effect": "Irreversible",
+      "resource_claims": [
+        {
+          "namespace": "file",
+          "key_from_param": "path",
+          "access": "ExclusiveWrite"
+        }
+      ],
+      "timeout": 30,
+      "criticality": "Required",
+      "requires_approval": {
+        "reason": "apply_patch modifies a workspace file irreversibly; human review required before writing",
+        "mode": "OncePerInvocation",
+        "risk_rule": "AnyRisk",
+        "ttl": 600
+      },
+      "preconditions": [],
+      "postconditions": [],
+      "evaluator_ref": null
+    }
+  ]
+}

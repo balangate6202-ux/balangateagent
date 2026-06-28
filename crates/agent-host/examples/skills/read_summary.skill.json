@@ -1,0 +1,72 @@
+{
+  "skill_id": "sample.read_summary",
+  "skill_version": "1.0.0",
+  "program_checksum": "sample-read-summary-v1",
+  "provenance": {
+    "publisher_id": "agent-host",
+    "signature_status": "SignedTrusted",
+    "trust": "Trusted",
+    "checksum": "sample-read-summary-v1"
+  },
+  "steps": [
+    {
+      "id": "read",
+      "kind": "Deterministic",
+      "capability_ref": "read_file",
+      "capability": ["Read"],
+      "inputs": [
+        {
+          "source": { "Constant": { "value": "README.md" } },
+          "as_param": "path",
+          "required": true,
+          "default": null
+        }
+      ],
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "content": { "type": "string" }
+        },
+        "required": ["content"]
+      },
+      "side_effect": "ReadOnly",
+      "resource_claims": [],
+      "timeout": 30,
+      "criticality": "Required",
+      "requires_approval": null,
+      "preconditions": [],
+      "postconditions": [],
+      "evaluator_ref": null
+    },
+    {
+      "id": "summarize",
+      "kind": "Semantic",
+      "capability_ref": "qwen-local",
+      "capability": ["Compute"],
+      "inputs": [
+        {
+          "source": { "Node": { "node_id": "read", "json_pointer": "/content" } },
+          "as_param": "text",
+          "required": true,
+          "default": null
+        }
+      ],
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "summary": { "type": "string" }
+        },
+        "required": ["summary"],
+        "additionalProperties": false
+      },
+      "side_effect": "Pure",
+      "resource_claims": [],
+      "timeout": 60,
+      "criticality": "Required",
+      "requires_approval": null,
+      "preconditions": [],
+      "postconditions": [],
+      "evaluator_ref": null
+    }
+  ]
+}

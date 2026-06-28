@@ -19,6 +19,7 @@
 //! Later INT tasks add `cli`.
 
 pub mod catalog;
+pub mod cli;
 pub mod model_host;
 pub mod service;
 pub mod tool_host;

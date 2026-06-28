@@ -466,11 +466,57 @@ impl<T: ToolHost, M: ModelHost> interpreter_protocol::traits::NodeExecutor
         PrepareResult::Ready(prepared)
     }
 
-    async fn revalidate(&self, _inv: &PreparedInvocation) -> Result<(), PrepareResult> {
-        // Filled in the next commit (epoch/expiry/tool/secret-version checks).
-        Err(PrepareResult::Failed(PrepareError::Transient(
-            "revalidate not yet implemented".to_string(),
-        )))
+    async fn revalidate(&self, inv: &PreparedInvocation) -> Result<(), PrepareResult> {
+        // Epoch drift → Transient (caller bumps generation + re-prepares).
+        let identity = Self::identity_of(&inv.executor);
+        let (policy_epoch, authority_epoch) = match &inv.executor {
+            ExecutorTarget::Tool(_) => self.tools.epochs().await,
+            ExecutorTarget::Model(_) => self.model.epochs().await,
+            ExecutorTarget::SubAgent(_) => {
+                return Err(PrepareResult::Failed(PrepareError::Permanent(
+                    "subagent deferred".to_string(),
+                )))
+            }
+        };
+        if (policy_epoch, authority_epoch) != (inv.policy_epoch, inv.authority_epoch) {
+            return Err(PrepareResult::Failed(PrepareError::Transient(
+                "epoch drift".to_string(),
+            )));
+        }
+
+        // Expiry.
+        if (self.now)() >= inv.expires_at {
+            return Err(PrepareResult::Failed(PrepareError::Transient(
+                "expired".to_string(),
+            )));
+        }
+
+        // Tool/model still present.
+        let present = match &inv.executor {
+            ExecutorTarget::Tool(_) => self.tools.tool_present(&identity).await,
+            ExecutorTarget::Model(_) => self.model.model_present(&identity).await,
+            ExecutorTarget::SubAgent(_) => false,
+        };
+        if !present {
+            return Err(PrepareResult::Failed(PrepareError::Permanent(
+                "executor gone".to_string(),
+            )));
+        }
+
+        // Every secret ref still materializes at its EXACT pinned version+digest.
+        for secret_ref in secret_refs_in(&inv.normalized_args) {
+            if self
+                .secrets
+                .materialize_exact(&secret_ref.secret_ref, &secret_ref.version, &secret_ref.digest)
+                .is_err()
+            {
+                return Err(PrepareResult::Failed(PrepareError::Transient(
+                    "secret version mismatch".to_string(),
+                )));
+            }
+        }
+
+        Ok(())
     }
 
     async fn execute(&self, inv: &PreparedInvocation) -> ExecutionReceipt {
@@ -1342,9 +1388,109 @@ mod tests {
     // revalidate
     // ====================================================================
 
+    #[tokio::test]
+    async fn revalidate_ok_when_unchanged() {
+        let exec = make_executor(
+            RecordingToolHost::new(),
+            StubModelHost::returning(json!({})),
+            PartyPolicies::default(),
+        );
+        let prepared = prepare_ready(
+            &exec,
+            deterministic_node(SideEffectClass::ReadOnly, None),
+            json!({"symbol": "X"}),
+        )
+        .await;
+        assert!(exec.revalidate(&prepared).await.is_ok());
+    }
 
+    #[tokio::test]
+    async fn revalidate_err_on_epoch_drift() {
+        let mut tools = RecordingToolHost::new();
+        tools.epochs = (2, 1);
+        let exec = make_executor(
+            tools,
+            StubModelHost::returning(json!({})),
+            PartyPolicies::default(),
+        );
+        let prepared = prepare_ready(
+            &exec,
+            deterministic_node(SideEffectClass::ReadOnly, None),
+            json!({"symbol": "X"}),
+        )
+        .await;
+        let err = exec.revalidate(&prepared).await.unwrap_err();
+        assert!(matches!(
+            err,
+            PrepareResult::Failed(PrepareError::Transient(ref m)) if m == "epoch drift"
+        ));
+    }
 
+    #[tokio::test]
+    async fn revalidate_err_on_executor_gone() {
+        let mut tools = RecordingToolHost::new();
+        tools.present = false;
+        let exec = make_executor(
+            tools,
+            StubModelHost::returning(json!({})),
+            PartyPolicies::default(),
+        );
+        let prepared = prepare_ready(
+            &exec,
+            deterministic_node(SideEffectClass::ReadOnly, None),
+            json!({"symbol": "X"}),
+        )
+        .await;
+        let err = exec.revalidate(&prepared).await.unwrap_err();
+        assert!(matches!(
+            err,
+            PrepareResult::Failed(PrepareError::Permanent(ref m)) if m == "executor gone"
+        ));
+    }
 
+    #[tokio::test]
+    async fn revalidate_err_on_secret_version_mismatch() {
+        let mut node = deterministic_node(SideEffectClass::ReadOnly, None);
+        node.inputs = vec![InputBinding {
+            source: InputSource::SecretRef {
+                secret_id: "api.key".into(),
+            },
+            as_param: "key".into(),
+            required: true,
+            default: None,
+        }];
+        struct RejectingMaterializer;
+        impl SecretMaterializer for RejectingMaterializer {
+            fn materialize_exact(
+                &self,
+                _secret_ref: &str,
+                version: &str,
+                _expected_digest: &str,
+            ) -> Result<SecretMaterial, SecretError> {
+                Err(SecretError::VersionMismatch {
+                    expected: "v4".into(),
+                    found: version.to_string(),
+                })
+            }
+        }
+        let exec = DefaultNodeExecutor::new(
+            RecordingToolHost::new(),
+            StubModelHost::returning(json!({})),
+            signed_trusted_provenance(),
+            Box::new(StubSecretResolver),
+            Box::new(RejectingMaterializer),
+            Box::new(StubCatalog),
+            PartyPolicies::default(),
+            permissive_ctx(),
+            fixed_now,
+        );
+        let prepared = prepare_ready(&exec, node, json!({})).await;
+        let err = exec.revalidate(&prepared).await.unwrap_err();
+        assert!(matches!(
+            err,
+            PrepareResult::Failed(PrepareError::Transient(ref m)) if m == "secret version mismatch"
+        ));
+    }
 
     // ====================================================================
     // execute — Semantic

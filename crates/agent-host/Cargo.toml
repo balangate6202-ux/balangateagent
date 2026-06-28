@@ -7,9 +7,16 @@ edition = "2024"
 name = "agent-host"
 path = "src/main.rs"
 
+[lib]
+name = "agent_host"
+path = "src/lib.rs"
+
 [dependencies]
 agent-runtime = { path = "../agent-runtime" }
 agent-core = { path = "../agent-core" }
+agent-contracts = { path = "../agent-contracts" }
+interpreter-protocol = { path = "../interpreter-protocol" }
+interpreter-runtime = { path = "../interpreter-runtime" }
 anyhow = "1"
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
